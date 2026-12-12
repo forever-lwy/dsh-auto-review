@@ -55,8 +55,8 @@ async function setup({ config = {}, script = [], sandboxDefault = 'workspace-wri
 
   // The user's own answerer: last in the chain.
   const asked = []
-  const user = { answer: userAnswer }
-  ctx.on('approval/request', async req => { asked.push(req); return user.answer })
+  const user = { answer: userAnswer, presented: [] }
+  ctx.on('approval/request', async req => { asked.push(req); user.presented.push(req.displayReason); return user.answer })
 
   const ran = []
   const tool = name => defineTool({
@@ -188,6 +188,156 @@ test('ask mode leaves escalations to the user and never calls the reviewer', asy
     await callTool(ctx, agent, 'escalating', 'x')
     assert.equal(asked.length, 1)
     assert.equal(adapter.calls.length, 0)
+  } finally { await ctx.fiber.dispose() }
+})
+
+// Model the provider's same-process lookup and lazy display text. The request
+// itself has no private fields and is never mutated by the answerer.
+function nativeRequests(ctx, agent) {
+  const pending = new WeakMap()
+  ctx.provide('antigravityNativeApprovals', { get: request => pending.get(request) })
+  return ({ rawInput = { CommandLine: 'npm test', Cwd: '/project/src' }, override, meta } = {}) => {
+    const details = JSON.stringify({ rawInput, locations: [{ path: '/project/src' }] })
+    const notes = []
+    const reason = 'Native run_command ' + details
+    const request = Object.freeze({
+      agent, toolName: 'run_command', reason, signal: new AbortController().signal,
+      get displayReason() { return { en: (notes[0]?.en ?? '') + reason, zh: (notes[0]?.zh ?? '') + reason } },
+      ...override,
+    })
+    pending.set(request, Object.freeze({
+      toolName: request.toolName, details, cwd: '/project/src', workspaceRoot: '/project',
+      showReview: note => notes.push(note), ...meta,
+    }))
+    return { request, notes, reason, details }
+  }
+}
+
+test('native model denial reaches one human approval with the original action, scope and audit pair', async () => {
+  const { ctx, adapter, asked, user } = await setup({
+    config: { defaultApproval: 'model', extraPolicy: 'Only run tests.' },
+    script: ['{"decision":"deny","risk":"medium","reason":"该命令会覆盖文件"}'], userAnswer: 'rejected',
+  })
+  try {
+    const { agent } = liveSession(ctx, { request: 'please run the tests' })
+    const { request, notes, details } = nativeRequests(ctx, agent)()
+    const audit = []
+    ctx.on('session/event', (_, event) => { if (/^approval\/(asked|decided)$/.test(event.type)) audit.push(event.data) })
+    assert.equal(await ctx.approval.request(request), 'rejected')
+    assert.deepEqual(asked, [request])
+    assert.equal(asked[0], request)
+    assert.equal(notes.length, 1)
+    assert.match(user.presented[0].zh, /中风险.*该命令会覆盖文件/)
+    assert.ok(user.presented[0].en.endsWith(request.reason))
+    assert.equal(audit.length, 2)
+    assert.equal(audit[0].reason, request.reason)
+    assert.equal(audit[1].id, audit[0].id)
+    assert.equal(adapter.calls.length, 1)
+    const call = adapter.calls[0]
+    assert.match(call.system, /do not require an earlier sandbox failure/)
+    assert.match(call.system, /Only run tests\./)
+    const prompt = call.messages[0].content[0].text
+    assert.match(prompt, /"kind": "antigravity-native"/)
+    assert.match(prompt, /please run the tests/)
+    assert.match(prompt, /"cwd": "\/project\/src"/)
+    assert.match(prompt, /"workspaceRoot": "\/project"/)
+    assert.deepEqual(JSON.parse(prompt.split('PENDING_ACTION\n')[1]), { tool: 'run_command', arguments: JSON.parse(details) })
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native allow, denial and reviewer failures isolate notes and suppress sensitive model output', async () => {
+  const { ctx, asked, user } = await setup({
+    config: { defaultApproval: 'model' },
+    script: ['{"decision":"allow","risk":"low"}', '{"decision":"deny","risk":"high","reason":"token=test-secret"}',
+      new Error('backend failed with test-secret'), 'not json'],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    const approved = issue()
+    assert.equal(await ctx.approval.request(approved.request), 'allowed-once')
+    assert.deepEqual(approved.notes, [])
+    assert.equal(asked.length, 0)
+    for (const match of [/高风险/, /未能完成审查/, /无法解析/]) {
+      const { request, notes } = issue()
+      assert.equal(await ctx.approval.request(request), 'allowed-once')
+      assert.equal(notes.length, 1)
+      assert.match(user.presented.at(-1).zh, match)
+      assert.doesNotMatch(JSON.stringify(notes), /test-secret/)
+    }
+    assert.equal(asked.length, 3)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native timeout explains the handoff while large inputs stay complete for the user', async () => {
+  const hang = options => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)))
+  const { ctx, asked, adapter, user } = await setup({
+    config: { defaultApproval: 'model', timeoutSeconds: 5, maxTextChars: 500 }, script: [hang],
+  })
+  const realTimeout = AbortSignal.timeout
+  try {
+    const rawInput = { Description: 'long'.repeat(300), CommandLine: 'npm test', Cwd: '/project' }
+    const { request } = nativeRequests(ctx, liveSession(ctx).agent)({ rawInput })
+    AbortSignal.timeout = () => realTimeout.call(AbortSignal, 20)
+    assert.equal(await ctx.approval.request(request), 'allowed-once')
+    assert.equal(asked.length, 1)
+    assert.match(user.presented[0].zh, /超时/)
+    assert.ok(user.presented[0].zh.endsWith(request.reason))
+    const prompt = adapter.calls[0].messages[0].content[0].text
+    const action = JSON.parse(prompt.split('PENDING_ACTION\n')[1])
+    assert.equal(action.arguments.truncated, true)
+    assert.equal(action.arguments.rawInput.CommandLine, rawInput.CommandLine)
+    assert.ok(!prompt.includes(rawInput.Description))
+  } finally {
+    AbortSignal.timeout = realTimeout
+    await ctx.fiber.dispose()
+  }
+})
+
+test('request text alone, unrelated metadata and real escalations do not select Native handling', async () => {
+  const { ctx, adapter, asked } = await setup({ config: { defaultApproval: 'model' } })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    const copied = issue()
+    await ctx.approval.request({ ...copied.request })
+    for (const options of [
+      { meta: { toolName: 'other' } }, { meta: { details: '{}' } }, { override: { callId: 'other' } },
+      { override: { reason: 'escalate sandbox to danger-full-access: ' + copied.details } },
+    ]) {
+      const { request, notes } = issue(options)
+      await ctx.approval.request(request)
+      assert.deepEqual(notes, [])
+    }
+    assert.equal(asked.length, 5)
+    for (const call of adapter.calls) assert.doesNotMatch(call.system, /Antigravity Native/)
+    assert.match(adapter.calls.at(-1).messages[0].content[0].text, /sandbox-escalation/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native final rejection or cancellation never hands off or annotates a question', async () => {
+  const started = Promise.withResolvers()
+  const wait = options => new Promise((_, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason))
+    started.resolve()
+  })
+  const { ctx, asked } = await setup({
+    config: { defaultApproval: 'model', onDeny: 'reject', onError: 'reject' },
+    script: ['{"decision":"deny","risk":"medium"}', 'bad JSON', wait],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    for (let i = 0; i < 2; i++) {
+      const { request, notes } = issue()
+      assert.equal(await ctx.approval.request(request), 'rejected')
+      assert.deepEqual(notes, [])
+    }
+    const controller = new AbortController()
+    const { request, notes } = issue({ override: { signal: controller.signal } })
+    const result = ctx.approval.request(request)
+    await started.promise
+    controller.abort()
+    assert.equal(await result, 'cancelled')
+    assert.deepEqual(notes, [])
+    assert.equal(asked.length, 0)
   } finally { await ctx.fiber.dispose() }
 })
 

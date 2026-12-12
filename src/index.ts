@@ -39,6 +39,7 @@ import {
   type ReviewSettings, type SandboxMode, type Verdict,
 } from './policy.js'
 import { askReviewer, buildInput, routeFor, type SessionLike } from './reviewer.js'
+import { denialNote, failureNote, nativeApproval, nativeArguments, type NativeApproval } from './antigravity.js'
 import { modelInfoRequestSchema, remoteInfo, SERVICE, type ReviewerModelInfo, type ReviewerModels } from './remote.js'
 
 export * from './policy.js'
@@ -282,14 +283,14 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   }
 
   async function review(kind: RequestKind, agent: AgentLike, access: AccessView, detail: {
-    reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal
+    reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal; native?: NativeApproval
   }): Promise<Verdict> {
     const current = settings()
     const timeout = AbortSignal.timeout(current.timeoutSeconds * 1000)
     const signal = AbortSignal.any([lifecycle.signal, timeout, ...(detail.signal ? [detail.signal] : [])])
     const run = (async () => {
-      let cwd = agent.session.header.cwd
-      const workingDirectory = c.get?.('workingDirectory')
+      let cwd = detail.native ? detail.native.cwd : agent.session.header.cwd
+      const workingDirectory = detail.native ? undefined : c.get?.('workingDirectory')
       if (workingDirectory?.ensure) {
         try { cwd = await workingDirectory.ensure(agent, signal) } catch { /* keep the header cwd */ }
       }
@@ -297,6 +298,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
         kind, session: agent.session, sandbox: access.sandbox, cwd,
         reason: detail.reason, tool: detail.tool, callId: detail.callId,
       }, current)
+      if (detail.native) input.workspaceRoot = detail.native.workspaceRoot
       if (internals.review) return internals.review(input, current, signal)
       return askReviewer(c.llm, routeFor(agent.session, current), current, input, signal)
     })()
@@ -305,7 +307,8 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     try {
       const verdict = await tracked
       if (current.logDecisions || verdict.decision === 'deny') {
-        ctx.logger.info('access-review: %s %s %s (%s)%s', verdict.decision, kind, detail.tool?.name ?? detail.callId ?? '', verdict.risk, verdict.reason ? `: ${verdict.reason}` : '')
+        const reason = !detail.native && verdict.reason ? `: ${verdict.reason}` : ''
+        ctx.logger.info('access-review: %s %s %s (%s)%s', verdict.decision, kind, detail.tool?.name ?? detail.callId ?? '', verdict.risk, reason)
       }
       return verdict
     } catch (error) {
@@ -379,24 +382,33 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     const access = accessOf(agent.session)
     if (access.builtinAuto || access.approval !== 'model') return next()
     const current = settings()
-    const kind: RequestKind = /^escalate sandbox to /.test(req.reason ?? '') ? 'sandbox-escalation' : 'approval-request'
+    const native = nativeApproval(req, () => c.get?.('antigravityNativeApprovals'))
+    const kind: RequestKind = native ? 'antigravity-native'
+      : /^escalate sandbox to /.test(req.reason ?? '') ? 'sandbox-escalation' : 'approval-request'
     const known = req.callId === undefined ? undefined : recentCalls.get(req.callId)
+    // The provider owns the localized displayReason. Keep the original
+    // request, audit pair and cancellation signal on the same waterfall.
+    const askUser = (note: { zh: string; en: string }) => {
+      try { native?.showReview(note) } catch { /* presentation must not change the decision */ }
+      return next()
+    }
     let verdict: Verdict
     try {
       verdict = await review(kind, agent, access, {
-        ...(req.reason ? { reason: req.reason } : {}),
-        tool: known ?? { name: req.toolName, arguments: undefined },
+        ...(native ? { native } : req.reason ? { reason: req.reason } : {}),
+        tool: known ?? { name: req.toolName, arguments: native ? nativeArguments(native.details, current.maxTextChars) : undefined },
         ...(req.callId ? { callId: req.callId } : {}),
         ...(req.signal ? { signal: req.signal } : {}),
       })
     } catch (error) {
       if (lifecycle.signal.aborted || req.signal?.aborted) return 'cancelled'
-      ctx.logger.warn('access-review: reviewer failed for %s: %s', req.toolName, errorText(error))
-      return current.onError === 'ask-user' ? next() : 'rejected'
+      const note = failureNote(error)
+      ctx.logger.warn('access-review: reviewer failed for %s: %s', req.toolName, native ? note.en : errorText(error))
+      return current.onError === 'ask-user' ? askUser(note) : 'rejected'
     }
-    if (lifecycle.signal.aborted) return 'cancelled'
+    if (lifecycle.signal.aborted || req.signal?.aborted) return 'cancelled'
     if (verdict.decision === 'allow') return 'allowed-once'
-    return current.onDeny === 'ask-user' ? next() : 'rejected'
+    return current.onDeny === 'ask-user' ? askUser(denialNote(verdict)) : 'rejected'
   }) as never, { prepend: true } as never)
 
   // `/access [sandbox] [approval]`: the composer control's write path, also typed by hand.
