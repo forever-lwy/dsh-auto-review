@@ -1,6 +1,6 @@
 /** The Settings → 自动审查 page. Edits stay local until Save; each write carries the revision it was read at. */
 import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { APPROVAL_MODES, FALLBACKS, GATE_SCOPES, SANDBOX_MODES } from '../policy.js'
+import { APPROVAL_MODES, FALLBACKS, GATE_SCOPES, LIMITS, SANDBOX_MODES } from '../policy.js'
 import type { AccessReviewRemote, ReviewerModelInfo, ReviewerModels } from '../remote.js'
 import { diffOps, parseDraft, parseReviewerKey, resetOps, resolveSection, reviewerKey, toDraft, type Draft, type DraftErrors } from './draft.js'
 import { fallbackT, type Translate } from './locales.js'
@@ -188,10 +188,13 @@ export function AccessReviewSettings(props: SettingsProps) {
 
       <fieldset>
         <legend>{t('section.outcome')}</legend>
+        <p className="dar2-hint">{t('hint.outcome')}</p>
         <div className="dar2-grid">
+          {field('denialThreshold', t('field.denialThreshold', { min: LIMITS.denialThreshold[0], max: LIMITS.denialThreshold[1] }), number('denialThreshold'))}
           {field('onDeny', t('field.onDeny'), select('onDeny', FALLBACKS.map(value => ({ value, label: t(`fallback.${value}`) }))))}
           {field('onError', t('field.onError'), select('onError', FALLBACKS.map(value => ({ value, label: t(`fallback.${value}`) }))))}
         </div>
+        <small className="dar2-hint">{t('hint.denialThreshold')}</small>
         <label className="dar2-toggle">
           <input type="checkbox" checked={draft.logDecisions} disabled={disabled} onChange={event => edit('logDecisions', event.target.checked)} />
           <span>{t('field.logDecisions')}{badge('logDecisions')}</span>

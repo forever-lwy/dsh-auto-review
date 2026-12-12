@@ -1,6 +1,5 @@
-import { clip, type Verdict } from './policy.js'
-
-interface ReviewNote { en: string; zh: string }
+import { clip } from './policy.js'
+import type { ReviewNote } from './decision.js'
 
 interface NativeDetails {
   rawInput: Record<string, unknown>
@@ -12,6 +11,8 @@ export interface NativeApproval {
   cwd?: string
   workspaceRoot?: string
   showReview(note: ReviewNote): void
+  /** Antigravity 0.9.2+ can distinguish a safer alternative from a hard stop. */
+  reportDenial?(kind: 'rework' | 'block'): void
 }
 
 interface NativeRegistry {
@@ -44,6 +45,7 @@ export function nativeApproval(
       details: { rawInput: details.rawInput, locations: details.locations },
       cwd: meta.cwd, workspaceRoot: meta.workspaceRoot,
       showReview: meta.showReview as NativeApproval['showReview'],
+      reportDenial: typeof meta.reportDenial === 'function' ? meta.reportDenial as NativeApproval['reportDenial'] : undefined,
     }
   } catch {
     // Provider absent, reloading or incompatible: use the ordinary approval path.
@@ -69,29 +71,4 @@ export function nativeArguments(details: NativeDetails, limit: number): unknown 
   const encoded = JSON.stringify(details.locations)
   const locations = encoded?.length > limit ? clip(encoded, limit) : details.locations
   return { rawInput, locations, truncated: true }
-}
-
-// Reviewer text is untrusted. Suppress the whole sentence if it appears to
-// quote credentials, a provider payload or multiline output.
-function explanation(text?: string): string {
-  if (!text || /[\p{Cc}\p{Cf}]|-----BEGIN|https?:\/\/|[a-z0-9+/_=-]{30,}/iu.test(text)) return ''
-  if (/(?:sk|ghp|github_pat|xox[baprs])[-_]|(?:bearer|basic)\s+\S+|(?:password|passwd|secret|token|api[ _-]?key|credential|authorization|cookie|signature|密码|密钥|令牌)["']?(?:\s|[:=：为])/iu.test(text)) return ''
-  return Array.from(text.trim()).slice(0, 200).join('')
-}
-
-export function denialNote(verdict: Verdict): ReviewNote {
-  const risk = { low: '低', medium: '中', high: '高' }[verdict.risk]
-  const reason = explanation(verdict.reason)
-  return {
-    en: 'The reviewer declined this action (' + verdict.risk + ' risk).' + (reason ? ' ' + reason : ''),
-    zh: '审批模型拒绝了此调用（' + risk + '风险）。' + reason,
-  }
-}
-
-/** Never forward provider error text, which can include headers and bodies. */
-export function failureNote(error: unknown): ReviewNote {
-  const text = error instanceof Error ? error.message : ''
-  if (/^reviewer timed out after /.test(text)) return { en: 'The reviewer timed out.', zh: '审批模型响应超时。' }
-  if (/^reviewer answer /.test(text)) return { en: 'Invalid review response.', zh: '审批模型返回的结果无法解析。' }
-  return { en: 'The reviewer could not complete this review.', zh: '审批模型未能完成审查。' }
 }

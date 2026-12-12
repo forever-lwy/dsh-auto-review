@@ -16,6 +16,7 @@ export interface Draft {
   timeoutSeconds: string
   gateScope: GateScope
   exemptTools: string
+  denialThreshold: string
   onDeny: Fallback
   onError: Fallback
   historyMessages: string
@@ -55,6 +56,7 @@ export function toDraft(settings: ReviewSettings): Draft {
     timeoutSeconds: String(settings.timeoutSeconds),
     gateScope: settings.gateScope,
     exemptTools: settings.exemptTools.join(', '),
+    denialThreshold: String(settings.denialThreshold),
     onDeny: settings.onDeny,
     onError: settings.onError,
     historyMessages: String(settings.historyMessages),
@@ -77,6 +79,8 @@ export function parseDraft(draft: Draft): { settings: ReviewSettings; errors?: u
   const errors: DraftErrors = {}
   const timeoutSeconds = integer(draft.timeoutSeconds, LIMITS.timeoutSeconds)
   if (timeoutSeconds === undefined) errors.timeoutSeconds = 'invalidNumber'
+  const denialThreshold = integer(draft.denialThreshold, LIMITS.denialThreshold)
+  if (denialThreshold === undefined) errors.denialThreshold = 'invalidNumber'
   const historyMessages = integer(draft.historyMessages, LIMITS.historyMessages)
   if (historyMessages === undefined) errors.historyMessages = 'invalidNumber'
   const recentActions = integer(draft.recentActions, LIMITS.recentActions)
@@ -95,6 +99,7 @@ export function parseDraft(draft: Draft): { settings: ReviewSettings; errors?: u
       timeoutSeconds, historyMessages, recentActions, maxTextChars,
       gateScope: draft.gateScope,
       exemptTools: draft.exemptTools.split(/[\s,，;；]+/),
+      denialThreshold,
       onDeny: draft.onDeny,
       onError: draft.onError,
       extraPolicy: draft.extraPolicy,

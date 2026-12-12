@@ -158,7 +158,7 @@ test('unattended full access needs an explicit risk confirmation; full + ask doe
   await click(item('sandbox:danger-full-access'))
   const dialog = document.querySelector('[data-risk]')
   assert.ok(dialog, 'full + model asks for confirmation')
-  assert.match(dialog.textContent, /审批模型而不是你/)
+  assert.match(dialog.textContent, /审批模型可以直接放行工具调用/)
   assert.equal(commands.length, before)
   await click(dialog.querySelector('[data-cancel]'))
   assert.equal(document.querySelector('[data-risk]'), null)
@@ -193,7 +193,7 @@ test('a failed switch shows the error and keeps the Host value', async () => {
 })
 
 test('built-in auto review is shown as such; each session has its own value', async () => {
-  projectionOf('s1').set({ sandbox: 'danger-full-access', approval: 'ask', builtinAuto: true })
+  await act(async () => projectionOf('s1').set({ sandbox: 'danger-full-access', approval: 'ask', builtinAuto: true }))
   await tick()
   assert.equal(trigger().textContent.replace(/\s+/g, ' ').trim(), '完全权限 · 内置审查')
   await act(async () => currentBinding.set(binding('s2')))
@@ -221,8 +221,46 @@ test('saving the settings writes only changed fields with the read revision', as
   assert.deepEqual(writes.at(-1), { ops: [{ op: 'set', path: ['defaultApproval'], value: 'model' }], revision: 1 })
 })
 
+test('review settings validate the rework limit and keep the error fallback independent', async () => {
+  const page = document.querySelector('#settings .dar2-settings')
+  const threshold = page.querySelector('input[id$="-denialThreshold"]')
+  const onDeny = page.querySelector('select[id$="-onDeny"]')
+  const onError = page.querySelector('select[id$="-onError"]')
+  const save = page.querySelector('[data-action=save]')
+  assert.match(threshold.labels[0].textContent, /熔断阈值（2–10 次）/)
+  assert.match(onDeny.labels[0].textContent, /拿不准或触发熔断/)
+  assert.match(page.textContent, /超高风险或明确禁止的操作一律拒绝/)
+  assert.equal(threshold.value, '3')
+  assert.equal(onDeny.value, 'ask-user')
+
+  const before = writes.length
+  const setLimit = value => act(async () => {
+    Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, 'value').set.call(threshold, value)
+    threshold.dispatchEvent(new w.Event('input', { bubbles: true }))
+  })
+  for (const invalid of ['', '1', '2.5', '11']) {
+    await setLimit(invalid)
+    await click(save)
+    assert.equal(threshold.getAttribute('aria-invalid'), 'true')
+    assert.equal(writes.length, before)
+  }
+  await setLimit('2')
+  assert.equal(threshold.hasAttribute('aria-invalid'), false)
+  await act(async () => {
+    onDeny.value = 'reject'
+    onDeny.dispatchEvent(new w.Event('change', { bubbles: true }))
+  })
+  assert.equal(onError.value, 'ask-user')
+  await click(save)
+  assert.equal(writes.length, before + 1)
+  assert.deepEqual(writes.at(-1).ops, [
+    { op: 'set', path: ['onDeny'], value: 'reject' },
+    { op: 'set', path: ['denialThreshold'], value: 2 },
+  ])
+})
+
 test('when the Host row stops serving, the built-in controls come back', async () => {
-  await fiber.dispose()
+  await act(async () => { await fiber.dispose() })
   await tick(); await tick()
   assert.equal(served, false)
   assert.ok(document.querySelector('.builtin-permission'))

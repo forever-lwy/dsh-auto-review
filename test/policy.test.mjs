@@ -5,6 +5,7 @@ import {
   markerOf, needsRiskConfirmation, parseAccessArgs, parseVerdict, readSettings, reviewSystemPrompt, reviewUserText,
 } from '../lib/index.js'
 import { diffOps, parseDraft, resetOps, toDraft, reviewerKey } from '../lib/client/draft.js'
+import { decide } from '../lib/decision.js'
 
 const defaults = { sandbox: 'workspace-write', policy: 'ask' }
 const fold = events => events.reduce((state, event) => applyAccessEvent(state, event), EMPTY_STATE)
@@ -57,10 +58,34 @@ test('verdict parsing is lenient about wrapping and strict about content', () =>
   assert.deepEqual(parseVerdict('{"decision":"allow","risk":"low"}'), { decision: 'allow', risk: 'low' })
   assert.deepEqual(parseVerdict('Sure.\n```json\n{"decision":"DENY","risk":"medium","reason":" too broad "}\n```'), { decision: 'deny', risk: 'medium', reason: 'too broad' })
   assert.equal(parseVerdict('{"decision":"allow","risk":"high"}').decision, 'deny', 'high risk is never allowed')
-  assert.equal(parseVerdict('{"decision":"allow"}').risk, 'medium')
+  assert.throws(() => parseVerdict('{"decision":"allow"}'), /risk/)
+  assert.throws(() => parseVerdict('{"decision":"allow","risk":"unknown"}'), /risk/)
+  assert.throws(() => parseVerdict('[ {"decision":"allow","risk":"low"} ]'), /not a JSON object/)
+  assert.throws(() => parseVerdict('[null,{"decision":"allow","risk":"low"},1]'), /not a JSON object/)
   assert.throws(() => parseVerdict('yes'), /no JSON/)
-  assert.throws(() => parseVerdict('{"decision":"maybe"}'), /allow\/deny/)
+  assert.throws(() => parseVerdict('{"decision":"maybe","risk":"low"}'), /decision/)
   assert.throws(() => parseVerdict('{decision: allow}'), /not valid JSON/)
+})
+
+test('critical and prohibited actions cannot reach a human or the tool, even on the tipping attempt', () => {
+  for (const decision of ['allow', 'ask', 'deny', 'rework', 'unknown']) {
+    const verdict = parseVerdict(JSON.stringify({ decision, risk: ' CRITICAL ' }))
+    assert.equal(verdict.decision, 'deny')
+    assert.equal(decide(verdict, 2, DEFAULT_SETTINGS).kind, 'block')
+  }
+  for (const [risk, decision, expected] of [
+    ['low', 'deny', 'rework'], ['medium', 'deny', 'ask'], ['high', 'deny', 'block'],
+    ['low', 'ask', 'ask'], ['medium', 'rework', 'rework'], ['medium', 'allow', 'allow'],
+    ['high', 'ask', 'ask'], ['high', 'allow', 'block'], ['high', 'rework', 'block'],
+  ]) {
+    const verdict = parseVerdict(JSON.stringify({ decision, risk }))
+    assert.equal(decide(verdict, 0, DEFAULT_SETTINGS).kind, expected)
+  }
+  assert.equal(decide({ decision: 'rework', risk: 'low' }, 2, DEFAULT_SETTINGS).kind, 'ask')
+  assert.equal(readSettings({ denialThreshold: 0 }).denialThreshold, 2)
+  assert.equal(readSettings({ denialThreshold: 999 }).denialThreshold, 10)
+  assert.match(reviewSystemPrompt(''), /materially safer alternative/)
+  assert.match(reviewSystemPrompt(''), /Always deny critical risk/)
 })
 
 test('/access arguments', () => {
