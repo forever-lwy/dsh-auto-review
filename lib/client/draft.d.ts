@@ -12,6 +12,7 @@ export interface Draft {
     timeoutSeconds: string;
     gateScope: GateScope;
     exemptTools: string;
+    denialThreshold: string;
     onDeny: Fallback;
     onError: Fallback;
     historyMessages: string;

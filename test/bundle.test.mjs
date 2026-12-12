@@ -37,7 +37,7 @@ test('every Config field is volatile and defaults match the policy defaults', ()
 })
 
 test('the Host half imports only packages installed plugins already load from the running DSH', async () => {
-  const files = ['index.js', 'policy.js', 'reviewer.js', 'remote.js']
+  const files = ['index.js', 'policy.js', 'reviewer.js', 'remote.js', 'decision.js', 'antigravity.js']
   const specifiers = new Set()
   for (const file of files) {
     const text = await readFile(new URL(`../lib/${file}`, import.meta.url), 'utf8')

@@ -10,8 +10,8 @@
  *   - ask:   the user, as before (native policy `ask`).
  *   - model: a reviewer model answers first; it sits at the front of the
  *            `approval/request` answerer chain, so it decides sandbox
- *            escalations and every other approval question. A denial or a
- *            reviewer failure goes to the user or is final, as configured.
+ *            escalations and every other approval question. It can ask
+ *            the agent to rework a plan, block it or defer to the user.
  *   - never: nothing is asked; requests are rejected (native policy `never`).
  *
  * Full access has nothing to escalate, so by default every tool call that is
@@ -26,6 +26,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
@@ -39,6 +40,8 @@ import {
   type ReviewSettings, type SandboxMode, type Verdict,
 } from './policy.js'
 import { askReviewer, buildInput, routeFor, type SessionLike } from './reviewer.js'
+import { nativeApproval, nativeArguments, type NativeApproval } from './antigravity.js'
+import { decide, feedback, instruction, reviewFailure, type Decision } from './decision.js'
 import { modelInfoRequestSchema, remoteInfo, SERVICE, type ReviewerModelInfo, type ReviewerModels } from './remote.js'
 
 export * from './policy.js'
@@ -69,7 +72,8 @@ export const Config = z.object({
   reviewerReasoning: z.string().default(d.reviewerReasoning).volatile().description('审批模型的推理强度 ID；留空用模型默认值'),
   gateScope: z.union(GATE_SCOPES as string[]).default(d.gateScope).volatile().description('逐次把关：off（只审批沙箱提权）/ full-access（完全权限下每次工具调用）/ always（任何沙箱下每次工具调用）'),
   exemptTools: z.array(z.string()).default([...d.exemptTools]).volatile().description('不做逐次把关的只读工具'),
-  onDeny: z.union(FALLBACKS as string[]).default(d.onDeny).volatile().description('模型拒绝时：ask-user（转给我决定）/ reject（直接拒绝）'),
+  onDeny: z.union(FALLBACKS as string[]).default(d.onDeny).volatile().description('模型拿不准或触发熔断时：ask-user（转给我决定）/ reject（直接拒绝）'),
+  denialThreshold: z.natural().min(LIMITS.denialThreshold[0]).max(LIMITS.denialThreshold[1]).default(d.denialThreshold).volatile().description('同一轮连续打回几次后触发熔断'),
   onError: z.union(FALLBACKS as string[]).default(d.onError).volatile().description('模型出错或超时时：ask-user / reject'),
   timeoutSeconds: z.natural().min(LIMITS.timeoutSeconds[0]).max(LIMITS.timeoutSeconds[1]).default(d.timeoutSeconds).volatile().description('单次审查超时（秒）'),
   historyMessages: z.natural().max(LIMITS.historyMessages[1]).default(d.historyMessages).volatile().description('提供给审批模型的最近用户消息条数'),
@@ -95,6 +99,7 @@ const viewSchema = zod.object({
 
 interface AgentLike {
   id?: string
+  inject?(message: ReturnType<typeof createUserMessage>): void
   session: SessionLike & { append(type: string, data: unknown): unknown }
 }
 interface ExecLike {
@@ -267,61 +272,92 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   const lifecycle = new AbortController()
   let closing = false
   const active = new Set<Promise<unknown>>()
-  /** Arguments of recent calls, for approval questions that only carry a call id. */
-  const recentCalls = new Map<string, { name: string; arguments: unknown }>()
-  const remember = (exec: ExecLike) => {
-    recentCalls.delete(exec.callId)
-    recentCalls.set(exec.callId, { name: exec.name, arguments: exec.arguments })
-    while (recentCalls.size > 256) recentCalls.delete(recentCalls.keys().next().value as string)
+  // The same call id can appear in independent sessions. Keep arguments,
+  // handoffs and corrective feedback only for the live execution.
+  interface LiveCall {
+    exec: ExecLike
+    handoff?: string
+    feedback?: string
   }
-  /** Calls the reviewer already judged; their approval question goes straight to the user. */
-  const handoff = new Set<string>()
-  const handOff = (callId: string) => {
-    handoff.add(callId)
-    if (handoff.size > 256) handoff.delete(handoff.values().next().value as string)
+  interface Turn { reworks: number; calls: Map<string, LiveCall>; pendingReset?: LiveCall }
+  const turns = new WeakMap<SessionLike, Turn>()
+  const turnOf = (session: SessionLike): Turn => {
+    let turn = turns.get(session)
+    if (!turn) {
+      turn = { reworks: 0, calls: new Map() }
+      turns.set(session, turn)
+    }
+    return turn
   }
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start' || event.type === 'turn/end') turns.delete(session)
+    if (event.type === 'permission/preset' || event.type === 'approval/policy' || event.type === 'sandbox/mode') {
+      const turn = turns.get(session)
+      if (turn) turn.reworks = 0
+    }
+  })
 
-  async function review(kind: RequestKind, agent: AgentLike, access: AccessView, detail: {
-    reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal
-  }): Promise<Verdict> {
-    const current = settings()
+  async function review(kind: RequestKind, agent: AgentLike, access: AccessView, current: ReviewSettings, detail: {
+    reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal; native?: NativeApproval
+  }): Promise<Decision> {
+    const turn = turnOf(agent.session)
     const timeout = AbortSignal.timeout(current.timeoutSeconds * 1000)
     const signal = AbortSignal.any([lifecycle.signal, timeout, ...(detail.signal ? [detail.signal] : [])])
     const run = (async () => {
-      let cwd = agent.session.header.cwd
-      const workingDirectory = c.get?.('workingDirectory')
+      let cwd = detail.native ? detail.native.cwd : agent.session.header.cwd
+      const workingDirectory = detail.native ? undefined : c.get?.('workingDirectory')
       if (workingDirectory?.ensure) {
         try { cwd = await workingDirectory.ensure(agent, signal) } catch { /* keep the header cwd */ }
       }
+      signal.throwIfAborted()
       const input = buildInput({
         kind, session: agent.session, sandbox: access.sandbox, cwd,
         reason: detail.reason, tool: detail.tool, callId: detail.callId,
       }, current)
+      if (detail.native) input.workspaceRoot = detail.native.workspaceRoot
       if (internals.review) return internals.review(input, current, signal)
       return askReviewer(c.llm, routeFor(agent.session, current), current, input, signal)
     })()
     const tracked = run.finally(() => active.delete(tracked))
     active.add(tracked)
+    const cancelled = () => lifecycle.signal.aborted || detail.signal?.aborted || turns.get(agent.session) !== turn
+    const tool = detail.tool?.name ?? detail.callId ?? ''
     try {
       const verdict = await tracked
-      if (current.logDecisions || verdict.decision === 'deny') {
-        ctx.logger.info('access-review: %s %s %s (%s)%s', verdict.decision, kind, detail.tool?.name ?? detail.callId ?? '', verdict.risk, verdict.reason ? `: ${verdict.reason}` : '')
+      if (cancelled()) return { kind: 'cancel' }
+      timeout.throwIfAborted()
+      const result = decide(verdict, turn.reworks, current)
+      // A tool admitted at the first gate can still request an escalation.
+      // Defer the reset until it finishes, unless a newer verdict supersedes it.
+      if (kind === 'tool-call' && result.kind === 'allow' && detail.callId !== undefined) {
+        turn.pendingReset = turn.calls.get(detail.callId)
+      } else {
+        delete turn.pendingReset
+        turn.reworks = result.kind === 'rework' ? turn.reworks + 1 : 0
       }
-      return verdict
+      if (current.logDecisions || result.kind !== 'allow') {
+        const reason = !detail.native && 'note' in result ? result.note.en : ''
+        ctx.logger.info('access-review: %s %s %s (%s, %s) %s', result.kind, kind, tool, verdict.risk, verdict.decision, reason)
+      }
+      return result
     } catch (error) {
-      if (timeout.aborted && !lifecycle.signal.aborted && !detail.signal?.aborted) throw new Error(`reviewer timed out after ${current.timeoutSeconds}s`)
-      throw error
+      if (cancelled()) return { kind: 'cancel' }
+      const failure = reviewFailure(error, current, timeout.aborted)
+      delete turn.pendingReset
+      turn.reworks = 0
+      ctx.logger.warn('access-review: reviewer failed for %s: %s', tool, failure.note.en)
+      return failure
     }
   }
 
   const display = (zh: string, en: string) => ({ en, zh })
 
-  // Per-call gate. Prepended so it sees each call before other policies; it
-  // still lets them veto first, and only gates calls they would allow.
+  // Per-call gate. Let other policies veto first.
   const disposeGate = ctx.on('tools/pre-execute' as never, (async (exec: ExecLike, next: () => Promise<PreDecision>): Promise<PreDecision> => {
     const agent = exec.agent
     if (agent === undefined || closing) return next()
-    remember(exec)
+    const call: LiveCall = { exec }
+    turnOf(agent.session).calls.set(exec.callId, call)
     const current = settings()
     const access = accessOf(agent.session)
     if (!gateApplies(access, current, { name: exec.name, inner: exec.parent !== undefined })) return next()
@@ -334,39 +370,18 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
         displayReason: display(`调用 ${exec.name} 需要你的批准。`, `Calling ${exec.name} needs your approval.`),
       }
     }
-    let verdict: Verdict
-    try {
-      verdict = await review('tool-call', agent, access, { tool: { name: exec.name, arguments: exec.arguments }, callId: exec.callId, signal: exec.signal })
-    } catch (error) {
-      if (lifecycle.signal.aborted || exec.signal.aborted) return { kind: 'cancel' }
-      const message = errorText(error)
-      if (current.onError === 'ask-user') {
-        handOff(exec.callId)
-        return {
-          kind: 'ask',
-          reason: `access-review: reviewer failed for tool "${exec.name}": ${message}`,
-          displayReason: display(`审批模型未能完成审查（${message}），请你决定。`, `The reviewer could not decide (${message}); please decide.`),
-        }
-      }
-      return { kind: 'deny', reason: `Auto review of tool "${exec.name}" failed; it was not executed: ${message}` }
-    }
-    if (lifecycle.signal.aborted) return { kind: 'cancel' }
-    if (verdict.decision === 'allow') return downstream
-    if (current.onDeny === 'ask-user') {
-      handOff(exec.callId)
-      return {
-        kind: 'ask',
-        reason: `access-review: reviewer denied tool "${exec.name}"${verdict.reason ? `: ${verdict.reason}` : ''}`,
-        displayReason: display(
-          `审批模型拒绝了此调用${verdict.reason ? `：${verdict.reason}` : '。'}`,
-          `The reviewer denied this call${verdict.reason ? `: ${verdict.reason}` : '.'}`,
-        ),
-      }
+    const decision = await review('tool-call', agent, access, current, {
+      tool: { name: exec.name, arguments: exec.arguments }, callId: exec.callId, signal: exec.signal,
+    })
+    if (exec.signal.aborted || lifecycle.signal.aborted || decision.kind === 'cancel') return { kind: 'cancel' }
+    if (decision.kind === 'allow') return downstream
+    if (decision.kind === 'ask') {
+      call.handoff = `access-review: "${exec.name}" ${decision.note.en}`
+      return { kind: 'ask', reason: call.handoff, displayReason: decision.note }
     }
     return {
-      kind: 'deny',
-      reason: `Auto review rejected tool "${exec.name}"; it was not executed${verdict.reason ? `. Reviewer: ${verdict.reason}` : ''}`,
-      info: { name: 'AccessReviewDeniedError', code: DENIED_CODE, ...(verdict.reason ? { reason: verdict.reason } : {}) },
+      kind: 'deny', reason: feedback(exec.name, decision),
+      info: { name: 'AccessReviewDeniedError', code: DENIED_CODE, reason: decision.note.en },
     }
   }) as never, { prepend: true } as never)
 
@@ -375,29 +390,73 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   const disposeAnswerer = ctx.on('approval/request' as never, (async (req: ApprovalRequestLike, next: () => Promise<Outcome>): Promise<Outcome> => {
     const agent = req.agent
     if (agent === undefined || closing) return next()
-    if (req.callId !== undefined && handoff.delete(req.callId)) return next()
+    const live = req.callId === undefined ? undefined : turns.get(agent.session)?.calls.get(req.callId)
+    const call = live?.exec.name === req.toolName ? live : undefined
+    if (call?.handoff !== undefined && call.handoff === req.reason) {
+      delete call.handoff
+      return next()
+    }
     const access = accessOf(agent.session)
     if (access.builtinAuto || access.approval !== 'model') return next()
     const current = settings()
-    const kind: RequestKind = /^escalate sandbox to /.test(req.reason ?? '') ? 'sandbox-escalation' : 'approval-request'
-    const known = req.callId === undefined ? undefined : recentCalls.get(req.callId)
-    let verdict: Verdict
-    try {
-      verdict = await review(kind, agent, access, {
-        ...(req.reason ? { reason: req.reason } : {}),
-        tool: known ?? { name: req.toolName, arguments: undefined },
-        ...(req.callId ? { callId: req.callId } : {}),
-        ...(req.signal ? { signal: req.signal } : {}),
-      })
-    } catch (error) {
-      if (lifecycle.signal.aborted || req.signal?.aborted) return 'cancelled'
-      ctx.logger.warn('access-review: reviewer failed for %s: %s', req.toolName, errorText(error))
-      return current.onError === 'ask-user' ? next() : 'rejected'
+    const native = nativeApproval(req, () => c.get?.('antigravityNativeApprovals'))
+    const kind: RequestKind = native ? 'antigravity-native'
+      : /^escalate sandbox to /.test(req.reason ?? '') ? 'sandbox-escalation' : 'approval-request'
+    if (call) delete call.feedback
+    const decision = await review(kind, agent, access, current, {
+      ...(native ? { native } : { reason: req.reason }),
+      tool: { name: req.toolName, arguments: native ? nativeArguments(native.details, current.maxTextChars) : call?.exec.arguments },
+      callId: req.callId, signal: req.signal,
+    })
+    if (req.signal?.aborted || lifecycle.signal.aborted || decision.kind === 'cancel') return 'cancelled'
+    if (decision.kind === 'allow') return 'allowed-once'
+    if (decision.kind === 'ask') {
+      // The provider owns the localized displayReason. Keep the original
+      // request, audit pair and cancellation signal on the same waterfall.
+      try { native?.showReview(decision.note) } catch { /* presentation cannot change the decision */ }
+      return next()
     }
-    if (lifecycle.signal.aborted) return 'cancelled'
-    if (verdict.decision === 'allow') return 'allowed-once'
-    return current.onDeny === 'ask-user' ? next() : 'rejected'
+    if (call) call.feedback = feedback(req.toolName, decision)
+    else if (native) {
+      try { native.reportDenial?.(decision.kind) } catch { /* older providers just see rejected */ }
+    } else {
+      // Standalone questions have no tool result to annotate. This source
+      // is excluded from USER_MESSAGES and cannot authorize future actions.
+      try {
+        agent.inject?.(createUserMessage({
+          source: { kind: 'user-approval' },
+          content: [{ type: 'text', text: 'Automatic review rejected the requested action. ' + instruction(decision.kind) }],
+        }))
+      } catch { /* a closing agent cannot receive further instructions */ }
+    }
+    return 'rejected'
   }) as never, { prepend: true } as never)
+
+  // rc.5 attributes all rejected approvals to the user. Correct both model
+  // content and nested tool errors, only for our own rejected execution.
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const downstream = await next()
+    const call = exec.agent && turns.get(exec.agent.session)?.calls.get(exec.callId)
+    if (!call?.feedback || call.exec !== exec || exec.signal.aborted || !result.isError
+      || downstream.kind !== 'accept' || downstream.content !== undefined || downstream.value !== undefined) return downstream
+    const info = result.error.info
+    if (info?.code !== 'APPROVAL_REJECTED' && info?.code !== 'SANDBOX_ESCALATION_REJECTED') return downstream
+    return {
+      kind: 'block', info, feedback: [{ type: 'text', text: call.feedback }],
+      additionalContexts: [...result.additionalContexts ?? [], ...downstream.additionalContexts ?? []],
+    }
+  }, { prepend: true })
+
+  ctx.on('tools/result', (exec) => {
+    const turn = exec.agent && turns.get(exec.agent.session)
+    const call = turn?.calls.get(exec.callId)
+    if (!turn || call?.exec !== exec) return
+    if (turn.pendingReset === call) {
+      delete turn.pendingReset
+      if (!exec.signal.aborted) turn.reworks = 0
+    }
+    turn.calls.delete(exec.callId)
+  })
 
   // `/access [sandbox] [approval]`: the composer control's write path, also typed by hand.
   ctx.inject(['commands'], (scoped: Context) => {

@@ -1,6 +1,6 @@
 /**
  * Reviewer: rebuild a compact, sourced view of the session for one pending
- * action and ask a model for an allow/deny verdict.
+ * action and ask a model for a risk assessment and decision.
  */
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import {
@@ -137,7 +137,7 @@ export async function askReviewer(llm: LlmLike, route: Route, settings: ReviewSe
     provider: route.provider,
     model: route.model,
     ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-    system: reviewSystemPrompt(settings.extraPolicy),
+    system: reviewSystemPrompt(settings.extraPolicy, input.kind),
     messages: [{ role: 'user', content: [{ type: 'text', text: reviewUserText(input, settings.maxTextChars) }] }],
     signal,
   })) {
@@ -149,6 +149,7 @@ export async function askReviewer(llm: LlmLike, route: Route, settings: ReviewSe
       const failure = chunk.reason.failure ?? {}
       throw new Error(`reviewer ${kind}: ${failure.code ?? ''} ${failure.message ?? ''}`.trim())
     }
+    if (kind !== 'stop') throw new Error('reviewer answer did not finish normally')
   }
   if (!finished) throw new Error('reviewer stream ended without finishing')
   const text = assembler.blocks().filter((block: any) => block.type === 'text').map((block: any) => block.text).join('')

@@ -55,8 +55,8 @@ async function setup({ config = {}, script = [], sandboxDefault = 'workspace-wri
 
   // The user's own answerer: last in the chain.
   const asked = []
-  const user = { answer: userAnswer }
-  ctx.on('approval/request', async req => { asked.push(req); return user.answer })
+  const user = { answer: userAnswer, presented: [] }
+  ctx.on('approval/request', async req => { asked.push(req); user.presented.push(req.displayReason); return user.answer })
 
   const ran = []
   const tool = name => defineTool({
@@ -191,6 +191,159 @@ test('ask mode leaves escalations to the user and never calls the reviewer', asy
   } finally { await ctx.fiber.dispose() }
 })
 
+// Model the provider's same-process lookup and lazy display text. The request
+// itself has no private fields and is never mutated by the answerer.
+function nativeRequests(ctx, agent) {
+  const pending = new WeakMap()
+  ctx.provide('antigravityNativeApprovals', { get: request => pending.get(request) })
+  return ({ rawInput = { CommandLine: 'npm test', Cwd: '/project/src' }, override, meta } = {}) => {
+    const details = JSON.stringify({ rawInput, locations: [{ path: '/project/src' }] })
+    const notes = []
+    const denials = []
+    const reason = 'Native run_command ' + details
+    const request = Object.freeze({
+      agent, toolName: 'run_command', reason, signal: new AbortController().signal,
+      get displayReason() { return { en: (notes[0]?.en ?? '') + reason, zh: (notes[0]?.zh ?? '') + reason } },
+      ...override,
+    })
+    pending.set(request, Object.freeze({
+      toolName: request.toolName, details, cwd: '/project/src', workspaceRoot: '/project',
+      showReview: note => notes.push(note), reportDenial: kind => denials.push(kind), ...meta,
+    }))
+    return { request, notes, denials, reason, details }
+  }
+}
+
+test('native uncertain review reaches one human approval with the original action, scope and audit pair', async () => {
+  const { ctx, adapter, asked, user } = await setup({
+    config: { defaultApproval: 'model', extraPolicy: 'Only run tests.' },
+    script: ['{"decision":"ask","risk":"medium","reason":"该命令会覆盖文件"}'], userAnswer: 'rejected',
+  })
+  try {
+    const { agent } = liveSession(ctx, { request: 'please run the tests' })
+    const { request, notes, details } = nativeRequests(ctx, agent)()
+    const audit = []
+    ctx.on('session/event', (_, event) => { if (/^approval\/(asked|decided)$/.test(event.type)) audit.push(event.data) })
+    assert.equal(await ctx.approval.request(request), 'rejected')
+    assert.deepEqual(asked, [request])
+    assert.equal(asked[0], request)
+    assert.equal(notes.length, 1)
+    assert.match(user.presented[0].zh, /中风险.*该命令会覆盖文件/)
+    assert.ok(user.presented[0].en.endsWith(request.reason))
+    assert.equal(audit.length, 2)
+    assert.equal(audit[0].reason, request.reason)
+    assert.equal(audit[1].id, audit[0].id)
+    assert.equal(adapter.calls.length, 1)
+    const call = adapter.calls[0]
+    assert.match(call.system, /do not require an earlier sandbox failure/)
+    assert.match(call.system, /Only run tests\./)
+    const prompt = call.messages[0].content[0].text
+    assert.match(prompt, /"kind": "antigravity-native"/)
+    assert.match(prompt, /please run the tests/)
+    assert.match(prompt, /"cwd": "\/project\/src"/)
+    assert.match(prompt, /"workspaceRoot": "\/project"/)
+    assert.deepEqual(JSON.parse(prompt.split('PENDING_ACTION\n')[1]), { tool: 'run_command', arguments: JSON.parse(details) })
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native allow, denial and reviewer failures isolate notes and suppress sensitive model output', async () => {
+  const { ctx, asked, user } = await setup({
+    config: { defaultApproval: 'model' },
+    script: ['{"decision":"allow","risk":"low"}', '{"decision":"ask","risk":"high","reason":"token=test-secret"}',
+      new Error('backend failed with test-secret'), 'not json'],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    const approved = issue()
+    assert.equal(await ctx.approval.request(approved.request), 'allowed-once')
+    assert.deepEqual(approved.notes, [])
+    assert.equal(asked.length, 0)
+    for (const match of [/高风险/, /未能完成审查/, /无法解析/]) {
+      const { request, notes } = issue()
+      assert.equal(await ctx.approval.request(request), 'allowed-once')
+      assert.equal(notes.length, 1)
+      assert.match(user.presented.at(-1).zh, match)
+      assert.doesNotMatch(JSON.stringify(notes), /test-secret/)
+    }
+    assert.equal(asked.length, 3)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native timeout explains the handoff while large inputs stay complete for the user', async () => {
+  const hang = options => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)))
+  const { ctx, asked, adapter, user } = await setup({
+    config: { defaultApproval: 'model', timeoutSeconds: 5, maxTextChars: 500 }, script: [hang],
+  })
+  const realTimeout = AbortSignal.timeout
+  try {
+    const rawInput = { Description: 'long'.repeat(300), CommandLine: 'npm test', Cwd: '/project' }
+    const { request } = nativeRequests(ctx, liveSession(ctx).agent)({ rawInput })
+    AbortSignal.timeout = () => realTimeout.call(AbortSignal, 20)
+    assert.equal(await ctx.approval.request(request), 'allowed-once')
+    assert.equal(asked.length, 1)
+    assert.match(user.presented[0].zh, /超时/)
+    assert.ok(user.presented[0].zh.endsWith(request.reason))
+    const prompt = adapter.calls[0].messages[0].content[0].text
+    const action = JSON.parse(prompt.split('PENDING_ACTION\n')[1])
+    assert.equal(action.arguments.truncated, true)
+    assert.equal(action.arguments.rawInput.CommandLine, rawInput.CommandLine)
+    assert.ok(!prompt.includes(rawInput.Description))
+  } finally {
+    AbortSignal.timeout = realTimeout
+    await ctx.fiber.dispose()
+  }
+})
+
+test('request text alone, unrelated metadata and real escalations do not select Native handling', async () => {
+  const { ctx, adapter, asked } = await setup({
+    config: { defaultApproval: 'model' }, script: Array(5).fill('{"decision":"ask","risk":"medium"}'),
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    const copied = issue()
+    await ctx.approval.request({ ...copied.request })
+    for (const options of [
+      { meta: { toolName: 'other' } }, { meta: { details: '{}' } }, { override: { callId: 'other' } },
+      { override: { reason: 'escalate sandbox to danger-full-access: ' + copied.details } },
+    ]) {
+      const { request, notes } = issue(options)
+      await ctx.approval.request(request)
+      assert.deepEqual(notes, [])
+    }
+    assert.equal(asked.length, 5)
+    for (const call of adapter.calls) assert.doesNotMatch(call.system, /Antigravity Native/)
+    assert.match(adapter.calls.at(-1).messages[0].content[0].text, /sandbox-escalation/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native final rejection or cancellation never hands off or annotates a question', async () => {
+  const started = Promise.withResolvers()
+  const wait = options => new Promise((_, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason))
+    started.resolve()
+  })
+  const { ctx, asked } = await setup({
+    config: { defaultApproval: 'model', onDeny: 'reject', onError: 'reject' },
+    script: ['{"decision":"deny","risk":"medium"}', 'bad JSON', wait],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    for (let i = 0; i < 2; i++) {
+      const { request, notes } = issue()
+      assert.equal(await ctx.approval.request(request), 'rejected')
+      assert.deepEqual(notes, [])
+    }
+    const controller = new AbortController()
+    const { request, notes } = issue({ override: { signal: controller.signal } })
+    const result = ctx.approval.request(request)
+    await started.promise
+    controller.abort()
+    assert.equal(await result, 'cancelled')
+    assert.deepEqual(notes, [])
+    assert.equal(asked.length, 0)
+  } finally { await ctx.fiber.dispose() }
+})
+
 test('full access + model reviews each non-exempt call; deny can be final', async () => {
   const { ctx, adapter, asked, ran, commands } = await setup({
     config: { onDeny: 'reject' },
@@ -221,7 +374,7 @@ test('full access + model: a denial with onDeny ask-user prompts the user once, 
     await callTool(ctx, agent, 'bash', 'rm -rf build')
     assert.equal(adapter.calls.length, 1, 'the handed-off question is not reviewed twice')
     assert.equal(asked.length, 1)
-    assert.match(asked[0].displayReason.zh, /审批模型拒绝了此调用：范围过大/)
+    assert.match(asked[0].displayReason.zh, /无法确定.*中风险.*范围过大/)
     assert.deepEqual(ran, [])
   } finally { await ctx.fiber.dispose() }
 })
@@ -275,6 +428,24 @@ test('reviewer failures follow onError', async () => {
   } finally { await strict.ctx.fiber.dispose() }
 })
 
+test('an incomplete stream cannot grant permission even if the visible JSON would allow it', async () => {
+  const { ctx, adapter, ran, asked } = await setup({
+    config: { defaultSandbox: 'danger-full-access', defaultApproval: 'model', onError: 'reject' },
+  })
+  try {
+    adapter.stream = async function* () {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '{"decision":"allow","risk":"low"}' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    }
+    const result = await callTool(ctx, liveSession(ctx).agent, 'bash', 'test')
+    assert.equal(result.isError, true)
+    assert.match(result.error.message, /failed/)
+    assert.deepEqual(ran, [])
+    assert.deepEqual(asked, [])
+  } finally { await ctx.fiber.dispose() }
+})
+
 test('reviewer timeouts fail over to the user', async () => {
   const hang = options => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)))
   const { ctx, asked, commands } = await setup({ config: { timeoutSeconds: 5 }, script: [hang] })
@@ -317,6 +488,238 @@ test('a delegated child without its own choice follows the parent model review',
     await callTool(ctx, agent, 'bash', 'child work')
     assert.equal(adapter.calls.length, 1)
     assert.match(adapter.calls[0].messages[0].content[0].text, /delegated sub-agent/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+const rework = '{"decision":"rework","risk":"low","reason":"只检查字段是否存在"}'
+const allow = '{"decision":"allow","risk":"low"}'
+const unsure = '{"decision":"ask","risk":"medium","reason":"目标不明确"}'
+const critical = '{"decision":"deny","risk":"critical","reason":"token=test-secret"}'
+
+test('full access reworks twice and sends only the tipping request to a human once', async () => {
+  const { ctx, adapter, asked, ran } = await setup({
+    config: { defaultSandbox: 'danger-full-access', defaultApproval: 'model' },
+    script: [rework, '{"decision":"deny","risk":"low"}', rework, rework],
+  })
+  try {
+    const { agent } = liveSession(ctx)
+    const first = await callTool(ctx, agent, 'bash', 'first')
+    assert.match(first.error.message, /只检查字段是否存在.*materially safer.*Do not retry/)
+    assert.equal(first.error.info.code, Plugin.DENIED_CODE)
+    const second = await callTool(ctx, agent, 'bash', 'second')
+    assert.match(second.content[0].text, /safer approach/)
+    assert.equal(asked.length, 0)
+    assert.deepEqual(ran, [])
+    await callTool(ctx, agent, 'bash', 'third')
+    assert.equal(asked.length, 1)
+    assert.match(asked[0].displayReason.zh, /连续打回 3 次.*熔断.*只检查字段是否存在/)
+    assert.deepEqual(ran, ['bash:third'])
+    const fourth = await callTool(ctx, agent, 'bash', 'fourth')
+    assert.equal(fourth.isError, true)
+    assert.equal(asked.length, 1)
+    assert.equal(adapter.calls.length, 4)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('critical verdicts override allow or handoff at the threshold, with no leaked reviewer text', async () => {
+  const { ctx, asked, ran } = await setup({
+    config: { defaultSandbox: 'danger-full-access', defaultApproval: 'model', denialThreshold: 2 },
+    script: [rework, critical, '{"decision":"allow","risk":"critical"}', '{"decision":"ask","risk":"critical"}', rework],
+  })
+  try {
+    const { agent } = liveSession(ctx)
+    await callTool(ctx, agent, 'bash', 'first')
+    for (let i = 0; i < 3; i++) {
+      const denied = await callTool(ctx, agent, 'bash', 'blocked')
+      assert.match(denied.error.message, /critical risk.*Stop this operation/)
+      assert.doesNotMatch(JSON.stringify(denied), /test-secret|safer approach/)
+    }
+    await callTool(ctx, agent, 'bash', 'last')
+    assert.deepEqual(ran, [])
+    assert.deepEqual(asked, [])
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('sandbox rejection explains a safer alternative and preserves the error code and human decisions', async () => {
+  const { ctx, asked, ran } = await setup({
+    config: { defaultApproval: 'model' },
+    script: [rework, critical, unsure], userAnswer: 'rejected',
+  })
+  try {
+    const { agent, injected } = liveSession(ctx)
+    const run = () => callTool(ctx, agent, 'escalating', 'check settings', 'repeat-id')
+    const first = await run()
+    assert.equal(first.error.info.code, 'SANDBOX_ESCALATION_REJECTED')
+    assert.match(first.content[0].text, /只检查字段是否存在.*materially safer/)
+    assert.doesNotMatch(first.error.message, /the user rejected/)
+    const blocked = await run()
+    assert.match(blocked.error.message, /Stop this operation/)
+    assert.doesNotMatch(JSON.stringify(blocked), /test-secret/)
+    const human = await run()
+    assert.match(human.error.message, /the user rejected escalating/)
+    assert.doesNotMatch(human.content[0].text, /Auto review/)
+    assert.deepEqual(injected, [])
+    assert.deepEqual(ran, [])
+    assert.equal(asked.length, 1)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('a slow approved tool cannot erase a later rejection in the same session', async () => {
+  const { ctx, asked } = await setup({
+    config: { defaultSandbox: 'danger-full-access', defaultApproval: 'model', denialThreshold: 2 },
+    script: [allow, rework, rework],
+  })
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  try {
+    ctx.on('tools/execute', async (exec, next) => {
+      if (exec.callId === 'slow') {
+        started.resolve()
+        await release.promise
+      }
+      return next()
+    })
+    const { agent } = liveSession(ctx)
+    const slow = callTool(ctx, agent, 'bash', 'build', 'slow')
+    await started.promise
+    assert.equal((await callTool(ctx, agent, 'bash', 'first')).isError, true)
+    release.resolve()
+    await slow
+    await callTool(ctx, agent, 'bash', 'second')
+    assert.equal(asked.length, 1)
+    assert.match(asked[0].displayReason.zh, /熔断/)
+  } finally {
+    release.resolve()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('reviewer failure breaks a rework streak even with a strict error fallback', async () => {
+  const { ctx, asked } = await setup({
+    config: { defaultApproval: 'model', onError: 'reject', denialThreshold: 2 },
+    script: [rework, '[{"decision":"allow","risk":"low"}]', rework],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    for (const kind of ['rework', 'block', 'rework']) {
+      const { request, denials } = issue()
+      assert.equal(await ctx.approval.request(request), 'rejected')
+      assert.deepEqual(denials, [kind])
+    }
+    assert.equal(asked.length, 0)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('a preliminary gate allow does not mask repeated sandbox denials', async () => {
+  const { ctx, asked, ran, adapter } = await setup({
+    config: { defaultApproval: 'model', gateScope: 'always', denialThreshold: 2 },
+    script: [allow, rework, allow, rework],
+  })
+  try {
+    const { agent } = liveSession(ctx)
+    await callTool(ctx, agent, 'escalating', 'one')
+    await callTool(ctx, agent, 'escalating', 'two')
+    assert.deepEqual(ran, ['escalating:two:danger-full-access'])
+    assert.equal(asked.length, 1)
+    assert.equal(adapter.calls.length, 4)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('a tool ask answered by the reviewer gets feedback, while human and other policy results survive', async () => {
+  const { ctx, asked, ran } = await setup({ config: { defaultApproval: 'model' }, script: [rework, unsure, rework], userAnswer: 'rejected' })
+  try {
+    const { agent } = liveSession(ctx)
+    ctx.on('tools/pre-execute', async () => ({ kind: 'ask', reason: 'check scope' }))
+    const run = () => callTool(ctx, agent, 'bash', 'inspect')
+    const first = await run()
+    assert.equal(first.error.info.code, 'APPROVAL_REJECTED')
+    assert.match(first.error.message, /materially safer/)
+    assert.match((await run()).error.message, /the user rejected tool/)
+    ctx.on('tools/post-execute', async () => ({ kind: 'block', feedback: [{ type: 'text', text: 'other policy' }] }))
+    assert.equal((await run()).content[0].text, 'other policy')
+    assert.deepEqual(ran, [])
+    assert.equal(asked.length, 1)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('standalone model refusals inject a sourced notice, never user authorization', async () => {
+  const { ctx, asked } = await setup({ config: { defaultApproval: 'model' }, script: [rework, critical, unsure] })
+  try {
+    const { agent, injected } = liveSession(ctx)
+    const ask = () => ctx.approval.request({ agent, toolName: 'custom', reason: 'request' })
+    assert.equal(await ask(), 'rejected')
+    assert.equal(injected[0].source.kind, 'user-approval')
+    assert.match(injected[0].content[0].text, /materially safer/)
+    assert.equal(await ask(), 'rejected')
+    assert.match(injected[1].content[0].text, /Stop this operation/)
+    assert.equal(await ask(), 'allowed-once')
+    assert.equal(injected.length, 2)
+    assert.equal(asked.length, 1)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('rework counters stay with the live session, clear on approval and expire on the next turn', async () => {
+  const { ctx, asked } = await setup({
+    config: { defaultApproval: 'model', denialThreshold: 2 },
+    script: [rework, rework, allow, rework, rework, rework, rework],
+  })
+  try {
+    const a = liveSession(ctx)
+    const b = liveSession(ctx)
+    const ask = ({ agent }) => ctx.approval.request({ agent, toolName: 'custom', reason: 'request' })
+    assert.deepEqual(await Promise.all([ask(a), ask(b)]), ['rejected', 'rejected'])
+    assert.equal(await ask(a), 'allowed-once')
+    assert.equal(await ask(a), 'rejected')
+    a.session.append('step/end', { turn: 1, step: 1 })
+    a.session.append('turn/end', { turn: 1 })
+    a.session.append('turn/start', { turn: 2 })
+    a.session.append('step/start', { turn: 2, step: 1 })
+    assert.equal(await ask(a), 'rejected')
+    assert.equal(asked.length, 0)
+    assert.equal(await ask(b), 'allowed-once')
+    assert.equal(await ask(a), 'allowed-once')
+    assert.deepEqual(asked.map(req => req.agent), [b.agent, a.agent])
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('Native sends only rework/block signals and puts the breaker reason on the original card', async () => {
+  const { ctx, asked, user } = await setup({
+    config: { defaultApproval: 'model', denialThreshold: 2 },
+    script: [critical, rework, rework, unsure, critical], userAnswer: 'rejected',
+  })
+  try {
+    const { agent, injected } = liveSession(ctx)
+    const issue = nativeRequests(ctx, agent)
+    for (const expected of [['block'], ['rework'], [], []]) {
+      const { request, denials } = issue()
+      assert.equal(await ctx.approval.request(request), 'rejected')
+      assert.deepEqual(denials, expected)
+    }
+    assert.equal(asked.length, 2)
+    assert.match(user.presented[0].zh, /连续打回 2 次.*熔断.*只检查字段是否存在.*Native run_command/)
+    assert.match(user.presented[1].zh, /无法确定.*目标不明确/)
+    const legacy = issue({ meta: { reportDenial: undefined } })
+    assert.equal(await ctx.approval.request(legacy.request), 'rejected')
+    assert.deepEqual(legacy.notes, [])
+    assert.deepEqual(injected, [])
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('strict fallback blocks uncertainty and the tipping request while preserving the error policy', async () => {
+  const { ctx, asked } = await setup({
+    config: { defaultApproval: 'model', onDeny: 'reject', denialThreshold: 2 },
+    script: [unsure, rework, rework, 'malformed'],
+  })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    for (const kind of ['block', 'rework', 'block']) {
+      const { request, denials } = issue()
+      assert.equal(await ctx.approval.request(request), 'rejected')
+      assert.deepEqual(denials, [kind])
+    }
+    assert.equal(asked.length, 0)
+    assert.equal(await ctx.approval.request(issue().request), 'allowed-once')
+    assert.equal(asked.length, 1)
   } finally { await ctx.fiber.dispose() }
 })
 

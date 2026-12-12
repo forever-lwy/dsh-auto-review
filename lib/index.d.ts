@@ -10,8 +10,8 @@
  *   - ask:   the user, as before (native policy `ask`).
  *   - model: a reviewer model answers first; it sits at the front of the
  *            `approval/request` answerer chain, so it decides sandbox
- *            escalations and every other approval question. A denial or a
- *            reviewer failure goes to the user or is final, as configured.
+ *            escalations and every other approval question. It can ask
+ *            the agent to rework a plan, block it or defer to the user.
  *   - never: nothing is asked; requests are rejected (native policy `never`).
  *
  * Full access has nothing to escalate, so by default every tool call that is
@@ -52,6 +52,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gateScope: z<string, string, "volatile-defined">;
     exemptTools: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
     onDeny: z<string, string, "volatile-defined">;
+    denialThreshold: z<number, number, "volatile-defined">;
     onError: z<string, string, "volatile-defined">;
     timeoutSeconds: z<number, number, "volatile-defined">;
     historyMessages: z<number, number, "volatile-defined">;
@@ -68,6 +69,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     gateScope: z<string, string, "volatile-defined">;
     exemptTools: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
     onDeny: z<string, string, "volatile-defined">;
+    denialThreshold: z<number, number, "volatile-defined">;
     onError: z<string, string, "volatile-defined">;
     timeoutSeconds: z<number, number, "volatile-defined">;
     historyMessages: z<number, number, "volatile-defined">;
