@@ -3,9 +3,8 @@
  * independent choices.
  *
  * - Sandbox (the native `sandbox/mode` knob): read-only, workspace-write or
- *   full access. It decides which operations need approval at all — a
- *   confined command the sandbox denies may be retried once with wider
- *   access, which asks for approval.
+ *   full access. A tool may require wider access before execution, or an
+ *   agent may request it explicitly, including after a sandbox denial.
  * - Approval: who answers such a request.
  *   - ask:   the user, as before (native policy `ask`).
  *   - model: a reviewer model answers first; it sits at the front of the
@@ -30,13 +29,14 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import {
   APPROVAL_MODES, DEFAULT_SETTINGS, EMPTY_STATE, FALLBACKS, GATE_SCOPES, LIMITS, SANDBOX_MODES,
   applyAccessEvent, deriveAccess, gateApplies, isFresh, markerOf, policyFor, readSettings,
-  type AccessState, type AccessView, type ApprovalMode, type KnobDefaults, type RequestKind,
+  type AccessState, type AccessView, type ApprovalMode, type EscalationContext, type KnobDefaults, type RequestKind,
   type ReviewSettings, type SandboxMode, type Verdict,
 } from './policy.js'
 import { askReviewer, buildInput, routeFor, type SessionLike } from './reviewer.js'
@@ -106,6 +106,7 @@ interface ExecLike {
   callId: string
   name: string
   arguments: unknown
+  host?: { readonly id: string; readonly cwd?: string }
   agent?: AgentLike
   parent?: unknown
   signal: AbortSignal
@@ -120,6 +121,30 @@ interface ApprovalRequestLike {
   signal?: AbortSignal
 }
 type Outcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+/** Compare the original parsed arguments, never clipped text or a model's justification. */
+function operationKey(exec: ExecLike): string | undefined {
+  const args = exec.arguments
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return
+  const entries = Object.entries(args).filter(([key]) => key !== 'sandbox_permissions' && key !== 'justification')
+  entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+  return JSON.stringify([exec.host?.id, exec.host?.cwd, entries])
+}
+
+function escalationContext(exec: ExecLike, denied: ReadonlyMap<string, string>): EscalationContext | undefined {
+  const args = exec.arguments
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return
+  if (!Object.hasOwn(args, 'sandbox_permissions')) return 'tool-required'
+  const previous = denied.get(exec.name)
+  return previous !== undefined && previous === operationKey(exec) ? 'retry' : 'explicit'
+}
+
+/** Shell denials arrive as structured successful tool results. Never parse stdout. */
+function shellDenied(name: string, value: unknown): boolean {
+  if (name !== 'bash' && name !== 'pwsh') return false
+  const sandbox = (value as { sandbox?: { denied?: boolean; runnerFailed?: boolean } } | null)?.sandbox
+  return sandbox?.denied === true && !sandbox.runnerFailed
+}
 
 const SANDBOX_ALIASES: Record<string, SandboxMode> = {
   'read-only': 'read-only', readonly: 'read-only', ro: 'read-only', read: 'read-only', 只读: 'read-only',
@@ -276,29 +301,41 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   // handoffs and corrective feedback only for the live execution.
   interface LiveCall {
     exec: ExecLike
+    denied: Map<string, string>
     handoff?: string
     feedback?: string
   }
-  interface Turn { reworks: number; calls: Map<string, LiveCall>; pendingReset?: LiveCall }
+  interface Turn {
+    reworks: number
+    calls: Map<string, LiveCall>
+    pendingReset?: LiveCall
+    /** Last sandbox-denied operation per tool, for reviewer context only. */
+    denied: Map<string, string>
+  }
   const turns = new WeakMap<SessionLike, Turn>()
   const turnOf = (session: SessionLike): Turn => {
     let turn = turns.get(session)
     if (!turn) {
-      turn = { reworks: 0, calls: new Map() }
+      turn = { reworks: 0, calls: new Map(), denied: new Map() }
       turns.set(session, turn)
     }
     return turn
   }
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start' || event.type === 'turn/end') turns.delete(session)
-    if (event.type === 'permission/preset' || event.type === 'approval/policy' || event.type === 'sandbox/mode') {
-      const turn = turns.get(session)
-      if (turn) turn.reworks = 0
+    const turn = turns.get(session)
+    if (!turn) return
+    const accessChanged = event.type === 'permission/preset' || event.type === 'approval/policy' || event.type === 'sandbox/mode'
+    if (accessChanged) turn.reworks = 0
+    if (accessChanged || event.type === 'working-directory/change' || event.type === 'workspace-root/change') {
+      // In-flight calls keep their original map, so late results cannot cross scopes.
+      turn.denied = new Map()
     }
   })
 
   async function review(kind: RequestKind, agent: AgentLike, access: AccessView, current: ReviewSettings, detail: {
     reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal; native?: NativeApproval
+    escalation?: EscalationContext
   }): Promise<Decision> {
     const turn = turnOf(agent.session)
     const timeout = AbortSignal.timeout(current.timeoutSeconds * 1000)
@@ -315,6 +352,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
         reason: detail.reason, tool: detail.tool, callId: detail.callId,
       }, current)
       if (detail.native) input.workspaceRoot = detail.native.workspaceRoot
+      if (detail.escalation) input.escalation = detail.escalation
       if (internals.review) return internals.review(input, current, signal)
       return askReviewer(c.llm, routeFor(agent.session, current), current, input, signal)
     })()
@@ -356,8 +394,9 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   const disposeGate = ctx.on('tools/pre-execute' as never, (async (exec: ExecLike, next: () => Promise<PreDecision>): Promise<PreDecision> => {
     const agent = exec.agent
     if (agent === undefined || closing) return next()
-    const call: LiveCall = { exec }
-    turnOf(agent.session).calls.set(exec.callId, call)
+    const turn = turnOf(agent.session)
+    const call: LiveCall = { exec, denied: turn.denied }
+    turn.calls.set(exec.callId, call)
     const current = settings()
     const access = accessOf(agent.session)
     if (!gateApplies(access, current, { name: exec.name, inner: exec.parent !== undefined })) return next()
@@ -405,6 +444,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     if (call) delete call.feedback
     const decision = await review(kind, agent, access, current, {
       ...(native ? { native } : { reason: req.reason }),
+      escalation: kind === 'sandbox-escalation' && call ? escalationContext(call.exec, call.denied) : undefined,
       tool: { name: req.toolName, arguments: native ? nativeArguments(native.details, current.maxTextChars) : call?.exec.arguments },
       callId: req.callId, signal: req.signal,
     })
@@ -447,7 +487,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     }
   }, { prepend: true })
 
-  ctx.on('tools/result', (exec) => {
+  ctx.on('tools/result', (exec, result) => {
     const turn = exec.agent && turns.get(exec.agent.session)
     const call = turn?.calls.get(exec.callId)
     if (!turn || call?.exec !== exec) return
@@ -456,6 +496,14 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
       if (!exec.signal.aborted) turn.reworks = 0
     }
     turn.calls.delete(exec.callId)
+    const denied = result.isError
+      ? result.error.info?.code === 'FS_SANDBOX_DENIED' || result.error.info?.code === 'SANDBOX_DENIED'
+      : shellDenied(exec.name, result.value)
+    if (denied || call.denied.has(exec.name)) {
+      const key = operationKey(exec)
+      if (key !== undefined && denied && !exec.signal.aborted) call.denied.set(exec.name, key)
+      else if (key === call.denied.get(exec.name)) call.denied.delete(exec.name)
+    }
   })
 
   // `/access [sandbox] [approval]`: the composer control's write path, also typed by hand.

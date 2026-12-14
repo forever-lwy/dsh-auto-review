@@ -3,9 +3,8 @@
  * independent choices.
  *
  * - Sandbox (the native `sandbox/mode` knob): read-only, workspace-write or
- *   full access. It decides which operations need approval at all — a
- *   confined command the sandbox denies may be retried once with wider
- *   access, which asks for approval.
+ *   full access. A tool may require wider access before execution, or an
+ *   agent may request it explicitly, including after a sandbox denial.
  * - Approval: who answers such a request.
  *   - ask:   the user, as before (native policy `ask`).
  *   - model: a reviewer model answers first; it sits at the front of the

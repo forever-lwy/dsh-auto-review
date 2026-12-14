@@ -1,4 +1,4 @@
-import { clip } from './policy.js'
+import { clip, type RecentAction } from './policy.js'
 import type { ReviewNote } from './decision.js'
 
 interface NativeDetails {
@@ -21,6 +21,50 @@ interface NativeRegistry {
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+const nativeNames = new Set(['read_file', 'write_file', 'edit_file', 'run_command', 'manage_task', 'search_web', 'generate_image'])
+const statuses = new Set(['pending', 'in_progress', 'approved', 'denied', 'completed', 'failed', 'refused', 'cancelled'])
+const operations = new Set(['read', 'write', 'edit', 'copy', 'copy-with-metadata', 'move', 'delete', 'chmod'])
+const issues = new Set(['permission-denied', 'read-only', 'not-found', 'already-exists'])
+
+function safePath(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 240
+    && /^(?:[a-z]:[\\/])?[\p{L}\p{N}._() +/\\-]+$/iu.test(value) && /[\\/.]/.test(value)
+    && !/(?:^|[/\\])\.(?![/\\]|\.[/\\])|[/\\]{2}|^[- ]| $/.test(value)
+    && !/(?:^|[/\\_.-])(?:ssh|auth|key|env|shadow)(?:[/\\_.-]|$)/i.test(value)
+    && !/password|passwd|secret|credential|token|api[_-]?key|authorization|cookie|signature|private|bearer|密钥|密码|令牌|凭据|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza)|[a-z0-9_]{40,}|\.(?:pem|p12|pfx|key|kdbx)$/i.test(value)
+}
+
+/**
+ * Read only the provider's bounded metadata. The notice body can include document
+ * contents, shell output, or even forged "approval:" lines. Never parse it.
+ * Older notices have only the tool and lifecycle status in their display label.
+ */
+export function nativeHistory(source: unknown): RecentAction | undefined {
+  if (!record(source) || source.kind !== 'agy-native-tool' || source.form !== 'notice'
+    || typeof source.summary !== 'string' || source.summary.length > 100) return
+  const [name, status, ...extra] = source.summary.split(' · ')
+  if (extra.length || !nativeNames.has(name) || !statuses.has(status)) return
+  const action: RecentAction = { name, origin: 'antigravity-native', status }
+  const detail = source.review
+  if (!record(detail) || detail.v !== 1 || detail.tool !== name || detail.status !== status) return action
+  const { approval, exitCode, issue, paths, uploadName, operations: hints } = detail
+  if (approval === 'approved' || approval === 'denied' || approval === 'cancelled') action.approval = approval
+  if (safePath(uploadName) && !/[/\\]/.test(uploadName)) action.uploadName = uploadName
+  if (Array.isArray(paths)) {
+    const accepted = paths.slice(0, 4).filter(safePath)
+    if (accepted.length) action.paths = accepted
+  }
+  if (Array.isArray(hints)) {
+    const accepted = hints.slice(0, 8).filter(item => typeof item === 'string' && operations.has(item))
+    if (accepted.length) action.operations = accepted
+  }
+  if (approval !== 'denied' && approval !== 'cancelled' && status !== 'denied' && status !== 'refused' && status !== 'cancelled') {
+    if (name === 'run_command' && approval === 'approved' && typeof exitCode === 'number' && Number.isSafeInteger(exitCode)) action.exitCode = exitCode
+    if (typeof issue === 'string' && issues.has(issue)) action.issue = issue
+  }
+  return action
 }
 
 /** Only the provider can associate the exact live request with its metadata.

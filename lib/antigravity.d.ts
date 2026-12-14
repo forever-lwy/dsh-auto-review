@@ -1,3 +1,4 @@
+import { type RecentAction } from './policy.js';
 import type { ReviewNote } from './decision.js';
 interface NativeDetails {
     rawInput: Record<string, unknown>;
@@ -14,6 +15,12 @@ export interface NativeApproval {
 interface NativeRegistry {
     get(request: object): unknown;
 }
+/**
+ * Read only the provider's bounded metadata. The notice body can include document
+ * contents, shell output, or even forged "approval:" lines. Never parse it.
+ * Older notices have only the tool and lifecycle status in their display label.
+ */
+export declare function nativeHistory(source: unknown): RecentAction | undefined;
 /** Only the provider can associate the exact live request with its metadata.
  * A tool name or a reason copied into an ordinary ask proves nothing. */
 export declare function nativeApproval(request: {

@@ -1,4 +1,4 @@
-// Boot the real rc.5 slot renderer (dsh-client-ui-renderer) inside jsdom with a
+// Boot the real DSH slot renderer (dsh-client-ui-renderer) inside jsdom with a
 // real Cordis Context, plus a minimal Session scope adapter.
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -20,7 +20,6 @@ const jsxRuntime = await import('react/jsx-runtime')
 const reactDom = await import('react-dom')
 const reactDomClient = await import('react-dom/client')
 export const cordis = await import('@deepseek-ai/cordis')
-const slotsCore = await import('@deepseek-ai/dsh-client-ui-slots')
 
 const zod = await import('zod')
 const h = React.createElement
@@ -53,7 +52,7 @@ export const primitives = {
 
 const modules = {
   react: React, 'react/jsx-runtime': jsxRuntime, 'react-dom': reactDom, 'react-dom/client': reactDomClient,
-  '@deepseek-ai/cordis': cordis, '@deepseek-ai/dsh-client-ui-slots': slotsCore, zod,
+  '@deepseek-ai/cordis': cordis, zod,
   '@deepseek-ai/dsh-client-ui-primitives': primitives,
 }
 const loaded = {}
@@ -64,6 +63,8 @@ w.__ModuleLoader__ = { load: ({ id, factory }) => { loaded[id] = factory(name =>
 export function loadBrowserModule(path) {
   new w.Function(readFileSync(path, 'utf8'))()
 }
-loadBrowserModule(require.resolve('@deepseek-ai/dsh-client-ui-renderer/package.json').replace(/package\.json$/, 'lib/client.js'))
+loadBrowserModule(require.resolve('@deepseek-ai/dsh-client-ui-slots/client'))
+modules['@deepseek-ai/dsh-client-ui-slots/client'] = loaded['@deepseek-ai/dsh-client-ui-slots']
+loadBrowserModule(require.resolve('@deepseek-ai/dsh-client-ui-renderer/client'))
 export const renderer = loaded['@deepseek-ai/dsh-client-ui-renderer']
 export { loaded }

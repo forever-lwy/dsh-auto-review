@@ -1,4 +1,4 @@
-import { type RequestKind, type ReviewInput, type ReviewSettings, type SandboxMode, type Verdict } from './policy.js';
+import { type RecentAction, type RequestKind, type ReviewInput, type ReviewSettings, type SandboxMode, type Verdict } from './policy.js';
 /** The Session members the reviewer reads. */
 export interface SessionLike {
     readonly id: string;
@@ -32,10 +32,7 @@ export interface Route {
 export interface SessionFacts {
     projectInstructions: string[];
     userMessages: string[];
-    recentActions: {
-        name: string;
-        arguments: string;
-    }[];
+    recentActions: RecentAction[];
     /** Arguments of `callId` as the model wrote them, when it is on the surface. */
     pending?: {
         name: string;
@@ -45,7 +42,7 @@ export interface SessionFacts {
 /**
  * Walk the model-visible surface once. Only human messages (and, in a
  * delegated child, its parent's task) are labelled as instructions; tool
- * calls are facts; assistant prose and tool results are left out.
+ * calls and their status are context. Exclude assistant prose and raw outputs.
  */
 export declare function collectFacts(session: SessionLike, settings: Pick<ReviewSettings, 'historyMessages' | 'recentActions'>, callId?: string): SessionFacts;
 /** The reviewer route: configured, or the session's own latest model. */
