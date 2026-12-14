@@ -1,20 +1,24 @@
-// The Host half against the real rc.5 services it composes with: Session
+// The Host half against the real 0.3.0-rc.1 services it composes with: Session
 // store and projections, ToolRuntime's pre-execute → ask → approval chain,
 // ApprovalService, the built-in permission preset service, and LlmRuntime
 // with a scripted reviewer adapter.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, LlmRuntime, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 import { approveEscalation } from '@deepseek-ai/dsh-sandbox'
+import { FsError } from '@deepseek-ai/dsh-fs'
+import * as PluginManagerTools from '@deepseek-ai/dsh-plugin-manager/tools'
 import { CommandRuntime } from '@deepseek-ai/dsh-commands'
 import * as Plugin from '../lib/index.js'
 
@@ -41,7 +45,7 @@ async function setup({ config = {}, script = [], sandboxDefault = 'workspace-wri
   })
   ctx.provide('shell')
   ctx.set('shell', { sandboxMode: sandboxDefault })
-  for (const service of [SessionStore, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, NativeToolExecutor, CommandRuntime]) await ctx.plugin(service)
+  for (const service of [SessionDataService, SessionStore, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, NativeToolRegistry, CommandRuntime]) await ctx.plugin(service)
   // The real command registry, read through the same lookup the executor uses.
   const probe = { id: 'probe', session: undefined }
   const commands = {
@@ -82,20 +86,30 @@ async function setup({ config = {}, script = [], sandboxDefault = 'workspace-wri
     },
   }))
 
-  // 0.2.2: apply awaits its projection registration; wait until the plugin is active.
+  // apply awaits its projection registration; wait until the plugin is active.
   const fiber = await ctx.plugin(Plugin, { reviewerProvider: 'reviewer', reviewerModel: 'judge', ...config })
   await fiber.await()
   return { ctx, adapter, asked, user, ran, commands, fiber }
 }
 
 let sessionCounter = 0
+/** Publish an in-memory session without opening a persistence backend. */
+function createSession(ctx, id, meta) {
+  const log = checkSessionLog(id, buildSessionHeader(id, meta), undefined, undefined, 'snapshot')
+  const session = ctx.sessions.prepare(new ArraySessionData(log, ctx.sessionData), { mode: 'create' })
+  const detach = ctx.sessions.enter(session)
+  ctx.effect(() => detach, 'detach test session')
+  ctx.sessions.announce(session)
+  return session
+}
+
 /** A fresh top-level session with one open turn, a human request and a pending tool call. */
 function liveSession(ctx, { request = 'please clean the build folder' } = {}) {
   const id = `s${++sessionCounter}`
-  const session = ctx.sessions.create(SessionId(id), { meta: { cwd: '/work' } })
+  const session = createSession(ctx, SessionId(id), { cwd: '/work' })
   const injected = []
   const agent = { id, session, inject: message => injected.push(message) }
-  // 0.2.2 pins permissions when the Agent is created (appends are rejected during session/created).
+  // Permissions are pinned when the Agent is created (appends are rejected during session/created).
   ctx.emit('agent/created', { agent, source: 'new' })
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
@@ -104,12 +118,13 @@ function liveSession(ctx, { request = 'please clean the build folder' } = {}) {
 }
 
 function callTool(ctx, agent, name, command, callId = `call-${name}-${Math.random().toString(36).slice(2)}`) {
+  const args = typeof command === 'string' ? { command } : command
+  const call = { type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }
   agent.session.append('assistant/message', {
     turn: 1, step: 1, stream: [],
-    message: createAssistantMessage({ content: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify({ command }) }], provider: 'p', model: 'm', stopReason: 'tool-calls' }),
+    message: createAssistantMessage({ content: [call], provider: 'p', model: 'm', stopReason: 'tool-calls' }),
   }, { surfaceOp: 'append' })
-  // 0.2.2 executes batches through the selected executor; unconditional tools need no step set.
-  return ctx.tools.execute({ calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify({ command }) }], agent, signal: new AbortController().signal })
+  return ctx.tools.execute({ calls: [call], agent, signal: new AbortController().signal })
     .then(batch => batch.results[0].result)
 }
 
@@ -313,6 +328,7 @@ test('request text alone, unrelated metadata and real escalations do not select 
     assert.equal(asked.length, 5)
     for (const call of adapter.calls) assert.doesNotMatch(call.system, /Antigravity Native/)
     assert.match(adapter.calls.at(-1).messages[0].content[0].text, /sandbox-escalation/)
+    assert.match(adapter.calls.at(-1).messages[0].content[0].text, /trigger is unknown/)
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -480,7 +496,7 @@ test('a delegated child without its own choice follows the parent model review',
   try {
     const parent = liveSession(ctx)
     commands.get('access').handler({ agent: parent.agent, rawInput: 'full model' })
-    const child = ctx.sessions.create(SessionId('child-1'), { meta: { cwd: '/work', parentSession: parent.session.id, origin: 'subagent' } })
+    const child = createSession(ctx, SessionId('child-1'), { cwd: '/work', parentSession: parent.session.id, origin: 'subagent' })
     child.append('sandbox/mode', { mode: 'danger-full-access', source: 'delegation' })
     child.append('turn/start', { turn: 1 })
     child.append('step/start', { turn: 1, step: 1 })
@@ -734,5 +750,139 @@ test('disposal stops gating and leaves model sessions on the native ask policy',
     await callTool(ctx, agent, 'escalating', 'after removal')
     assert.equal(adapter.calls.length, 0, 'no reviewer after disposal')
     assert.equal(asked.length, 1, 'the escalation falls back to the user')
+  } finally { await ctx.fiber.dispose() }
+})
+
+const lastReview = adapter => adapter.calls.at(-1).messages[0].content[0].text
+
+test('DSH plugin_manager still reviews each read-only page before execution and preserves the host reason', async () => {
+  const { ctx, adapter, asked } = await setup({
+    config: { defaultApproval: 'model' }, script: [allow, rework, unsure, critical], userAnswer: 'rejected',
+  })
+  try {
+    const { agent } = liveSession(ctx, { request: '检查插件运行情况' })
+    const ran = []
+    ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write' }) })
+    ctx.provide('pluginManager', {
+      listBundles() { ran.push('list_bundles'); return [] },
+      listPlugins() { ran.push('list_plugins'); return [] },
+      listVersionExemptions() { ran.push('list_version_exemptions'); return {} },
+    })
+    PluginManagerTools.apply(ctx)
+    const audit = []
+    ctx.on('session/event', (_, event) => { if (event.type === 'approval/asked') audit.push(event.data) })
+    const run = args => callTool(ctx, agent, 'plugin_manager', args)
+    assert.equal((await run({ action: 'list_bundles', limit: 100 })).isError, false)
+    const page = { action: 'list_bundles', limit: 8, offset: 1 }
+    assert.equal((await run(page)).error.info.code, 'SANDBOX_ESCALATION_REJECTED')
+    const pending = JSON.parse(lastReview(adapter).split('PENDING_ACTION\n')[1])
+    assert.deepEqual(JSON.parse(pending.arguments), page)
+    assert.equal(pending.reason, audit[1].reason)
+    assert.match(pending.reason, /escalate sandbox to danger-full-access: plugin_manager/)
+    assert.match(adapter.calls[1].system, /even for read-only queries/)
+    assert.equal((await run({ action: 'list_plugins' })).error.info.code, 'SANDBOX_ESCALATION_REJECTED')
+    assert.equal(asked.length, 1)
+    assert.equal(asked[0].reason, audit[2].reason)
+    assert.equal((await run({ action: 'list_version_exemptions' })).error.info.code, 'SANDBOX_ESCALATION_REJECTED')
+    assert.deepEqual(ran, ['list_bundles'])
+    assert.equal(audit.length, 4)
+    assert.equal(adapter.calls.length, 4)
+    for (const call of adapter.calls) {
+      assert.match(call.messages[0].content[0].text, /tool requires one-time approval before execution/)
+      assert.doesNotMatch(call.messages[0].content[0].text, /sandbox denied an operation|for a retry/)
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
+// Simulate the two structured DSH denial formats without running a shell or writing files.
+function registerSandboxTool(ctx, name) {
+  ctx.tools.register(defineTool({
+    name, description: 'sandbox test',
+    parameters: {
+      command: { type: 'string', required: true },
+      sandbox_permissions: { type: 'string' }, justification: { type: 'string' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          sandbox: {
+            type: 'object', additionalProperties: false,
+            properties: { denied: { type: 'boolean' }, runnerFailed: { type: 'boolean' } },
+          },
+        },
+      },
+      render: () => [{ type: 'text', text: '[sandbox: file access denied under workspace-write mode] private-output' }],
+    },
+    async execute(args, exec) {
+      if (args.sandbox_permissions) {
+        await approveEscalation(
+          { requestedMode: args.sandbox_permissions, effectiveMode: 'workspace-write', justification: args.justification, subject: 'operation' },
+          { approver: ctx.approval, agent: exec.agent, callId: exec.callId, toolName: name, signal: exec.signal },
+        )
+        return {}
+      }
+      if (name === 'write') throw new FsError('private-output', 'FS_SANDBOX_DENIED')
+      return { sandbox: { denied: args.command !== 'text-only', runnerFailed: args.command === 'runner-failure' } }
+    },
+  }))
+}
+
+const wider = command => ({ command, sandbox_permissions: 'danger-full-access', justification: 'The sandbox denied this before.' })
+
+test('only a matching structured sandbox denial supports a retry, never a reviewer rejection or a claim', async () => {
+  const { ctx, adapter } = await setup({ config: { defaultApproval: 'model', recentActions: 0 }, script: [allow, allow, rework, allow, allow] })
+  try {
+    registerSandboxTool(ctx, 'write')
+    const a = liveSession(ctx).agent
+    const b = liveSession(ctx).agent
+    const run = (agent, args) => callTool(ctx, agent, 'write', args)
+    assert.equal((await run(a, 'first')).error.info.code, 'FS_SANDBOX_DENIED')
+    await run(b, wider('first'))
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
+    await run(a, wider('other'))
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
+    assert.equal((await run(a, wider('first'))).error.info.code, 'SANDBOX_ESCALATION_REJECTED')
+    assert.match(lastReview(adapter), /wider access for a retry/)
+    assert.doesNotMatch(lastReview(adapter), /private-output/)
+    await run(a, wider('first'))
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
+    await run(a, 'first')
+    a.session.append('workspace-root/change', { cwd: '/other' })
+    await run(a, wider('first'))
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('shell retry evidence comes from sandbox.denied, excluding runner failures and marker text', async () => {
+  const { ctx, adapter } = await setup({ config: { defaultApproval: 'model' }, script: [allow, allow, allow, allow] })
+  try {
+    registerSandboxTool(ctx, 'pwsh')
+    const { agent } = liveSession(ctx)
+    const run = args => callTool(ctx, agent, 'pwsh', args)
+    for (const command of ['text-only', 'runner-failure', 'blocked']) {
+      await run(command)
+      await run(wider(command))
+      assert.match(lastReview(adapter), command === 'blocked' ? /wider access for a retry/ : /No matching sandbox denial/)
+      assert.doesNotMatch(lastReview(adapter), /private-output/)
+    }
+    await run(wider('blocked'))
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('a pending sandbox failure cannot follow a permission change into the new scope', async () => {
+  const { ctx, adapter } = await setup({ config: { defaultApproval: 'model' }, script: [allow] })
+  try {
+    registerSandboxTool(ctx, 'write')
+    const { agent, session } = liveSession(ctx)
+    ctx.on('tools/post-execute', async (_, result, next) => {
+      if (result.error?.info?.code === 'FS_SANDBOX_DENIED') session.append('sandbox/mode', { mode: 'read-only' })
+      return next()
+    })
+    assert.equal((await callTool(ctx, agent, 'write', 'first')).error.info.code, 'FS_SANDBOX_DENIED')
+    await callTool(ctx, agent, 'write', wider('first'))
+    assert.match(lastReview(adapter), /"sandbox": "read-only"/)
+    assert.match(lastReview(adapter), /No matching sandbox denial/)
   } finally { await ctx.fiber.dispose() }
 })

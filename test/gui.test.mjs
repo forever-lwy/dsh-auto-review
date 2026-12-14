@@ -1,4 +1,4 @@
-// The shipped lib/client.js on the real rc.5 slot renderer in jsdom, next to
+// The shipped lib/client.js on the real DSH slot renderer in jsdom, next to
 // stand-ins for the built-in permission chip and General row, and — when the
 // sibling project is built — the real dsh-appearance client and its tray.
 import { test } from 'node:test'
@@ -22,8 +22,10 @@ function observable(initial) {
   }
 }
 
-// --- a miniature rc.5 shell -------------------------------------------------
+// --- a miniature Web shell --------------------------------------------------
 const ctx = new cordis.Context()
+// The renderer tracks module styles. No managed stylesheets are loaded in jsdom.
+ctx.provide('modules', { activeRecords: () => [], subscribeModules: () => () => {} })
 await ctx.plugin(renderer)
 
 const dictionaries = {}
