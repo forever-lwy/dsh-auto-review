@@ -1,7 +1,7 @@
 import type { ReviewSettings, Verdict } from './policy.js'
 
 export type ReviewNote = { en: string; zh: string }
-type Refusal = { kind: 'ask' | 'block' | 'rework'; note: ReviewNote; failed?: boolean }
+type Refusal = { kind: 'ask' | 'block' | 'rework'; note: ReviewNote; failed?: boolean; cause?: 'threshold' | 'timeout' | 'invalid-response' | 'error' }
 export type Decision =
   | { kind: 'allow' }
   | { kind: 'cancel' }
@@ -18,7 +18,7 @@ function explanation(text?: string): string {
 /** Risk limits precede every fallback, including the circuit breaker.
  * Older reviewers can still use deny for a fixable low-risk request or
  * for a medium-risk action lacking clear authorization. */
-export function decide(verdict: Verdict, priorReworks: number, settings: ReviewSettings): Decision {
+export function decide(verdict: Verdict, priorReworks: number, settings: ReviewSettings): Exclude<Decision, { kind: 'cancel' }> {
   const { risk, decision } = verdict
   const prohibited = risk === 'critical' || (risk === 'high' && decision !== 'ask')
   if (!prohibited && decision === 'allow') return { kind: 'allow' }
@@ -35,6 +35,7 @@ export function decide(verdict: Verdict, priorReworks: number, settings: ReviewS
     : rework ? 'The reviewer requested a safer approach' : 'The reviewer needs a decision'
   return {
     kind: prohibited ? 'block' : rework && !limit ? 'rework' : settings.onDeny === 'ask-user' ? 'ask' : 'block',
+    ...(limit ? { cause: 'threshold' as const } : {}),
     note: {
       en: en + ' (' + risk + ' risk).' + (reason ? ' ' + reason : ''),
       zh: zh + '（' + zhRisk + '风险）。' + reason,
@@ -45,12 +46,13 @@ export function decide(verdict: Verdict, priorReworks: number, settings: ReviewS
 /** Never forward provider error text, which can include headers and bodies. */
 export function reviewFailure(error: unknown, settings: ReviewSettings, timedOut: boolean): Refusal {
   const text = error instanceof Error ? error.message : ''
-  const note = timedOut
+  const cause = timedOut ? 'timeout' : /^reviewer answer /.test(text) ? 'invalid-response' : 'error'
+  const note = cause === 'timeout'
     ? { en: 'The reviewer timed out after ' + settings.timeoutSeconds + 's.', zh: '审批模型响应超时。' }
-    : /^reviewer answer /.test(text)
+    : cause === 'invalid-response'
       ? { en: 'Invalid review response.', zh: '审批模型返回的结果无法解析。' }
       : { en: 'The reviewer could not complete this review.', zh: '审批模型未能完成审查。' }
-  return { kind: settings.onError === 'ask-user' ? 'ask' : 'block', note, failed: true }
+  return { kind: settings.onError === 'ask-user' ? 'ask' : 'block', note, cause, failed: true }
 }
 
 /** A rejection never authorizes retrying the same effect via another tool. */

@@ -53,7 +53,7 @@ export interface ReviewSettings {
     historyMessages: number;
     /** Recent tool calls shown to the reviewer. */
     recentActions: number;
-    /** Cap for any single text the reviewer receives (arguments, a message). */
+    /** Per-text cap for context. The pending executable payload is never clipped. */
     maxTextChars: number;
     /** Extra rules from the operator, appended to the reviewer policy. */
     extraPolicy: string;
@@ -173,6 +173,7 @@ export declare const REVIEW_POLICY = "You review exactly one pending action of a
 export declare function reviewSystemPrompt(extraPolicy: string, kind?: RequestKind): string;
 /** Shorten one text to `max` characters, marking what was cut. */
 export declare function clip(value: string, max: number): string;
+export declare function isActionBody(key: string): boolean;
 /** The user message sent to the reviewer. */
 export declare function reviewUserText(input: ReviewInput, maxChars: number): string;
 /**

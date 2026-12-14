@@ -41,6 +41,7 @@ import {
 } from './policy.js'
 import { askReviewer, buildInput, routeFor, type SessionLike } from './reviewer.js'
 import { nativeApproval, nativeArguments, type NativeApproval } from './antigravity.js'
+import { ReviewAudit } from './audit.js'
 import { decide, feedback, instruction, reviewFailure, type Decision } from './decision.js'
 import { modelInfoRequestSchema, remoteInfo, SERVICE, type ReviewerModelInfo, type ReviewerModels } from './remote.js'
 
@@ -78,7 +79,7 @@ export const Config = z.object({
   timeoutSeconds: z.natural().min(LIMITS.timeoutSeconds[0]).max(LIMITS.timeoutSeconds[1]).default(d.timeoutSeconds).volatile().description('单次审查超时（秒）'),
   historyMessages: z.natural().max(LIMITS.historyMessages[1]).default(d.historyMessages).volatile().description('提供给审批模型的最近用户消息条数'),
   recentActions: z.natural().max(LIMITS.recentActions[1]).default(d.recentActions).volatile().description('提供给审批模型的最近工具调用条数'),
-  maxTextChars: z.natural().min(LIMITS.maxTextChars[0]).max(LIMITS.maxTextChars[1]).default(d.maxTextChars).volatile().description('单段文本（参数、消息）的最大字符数'),
+  maxTextChars: z.natural().min(LIMITS.maxTextChars[0]).max(LIMITS.maxTextChars[1]).default(d.maxTextChars).volatile().description('单段上下文最大字符数，待审命令和脚本完整保留'),
   extraPolicy: z.string().default(d.extraPolicy).volatile().description('附加审查规则（追加到审批模型的系统提示）'),
   logDecisions: z.boolean().default(d.logDecisions).volatile().description('在宿主日志中记录每次审查结论'),
 })
@@ -229,6 +230,8 @@ export interface Internals {
 
 export async function apply(ctx: Context, config: Record<string, unknown> = {}, internals: Internals = {}): Promise<void> {
   const c = ctx as any
+  const audit = new ReviewAudit(() => ctx.logger.warn('access-review: unable to append redacted audit log'))
+  type RecordEntry = ReturnType<ReviewAudit['record']>
   const settings = () => readSettings(config)
   const defaults = (): KnobDefaults => ({
     sandbox: (c.shell?.sandboxMode as SandboxMode | undefined) ?? 'workspace-write',
@@ -302,7 +305,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   interface LiveCall {
     exec: ExecLike
     denied: Map<string, string>
-    handoff?: string
+    handoff?: { reason: string; entry: RecordEntry }
     feedback?: string
   }
   interface Turn {
@@ -336,7 +339,8 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
   async function review(kind: RequestKind, agent: AgentLike, access: AccessView, current: ReviewSettings, detail: {
     reason?: string; tool?: { name: string; arguments: unknown }; callId?: string; signal?: AbortSignal; native?: NativeApproval
     escalation?: EscalationContext
-  }): Promise<Decision> {
+  }): Promise<Exclude<Decision, { kind: 'cancel' }> & { entry: RecordEntry } | { kind: 'cancel' }> {
+    const started = Date.now()
     const turn = turnOf(agent.session)
     const timeout = AbortSignal.timeout(current.timeoutSeconds * 1000)
     const signal = AbortSignal.any([lifecycle.signal, timeout, ...(detail.signal ? [detail.signal] : [])])
@@ -359,12 +363,14 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     const tracked = run.finally(() => active.delete(tracked))
     active.add(tracked)
     const cancelled = () => lifecycle.signal.aborted || detail.signal?.aborted || turns.get(agent.session) !== turn
-    const tool = detail.tool?.name ?? detail.callId ?? ''
+    const tool = detail.tool?.name ?? ''
     try {
       const verdict = await tracked
       if (cancelled()) return { kind: 'cancel' }
       timeout.throwIfAborted()
       const result = decide(verdict, turn.reworks, current)
+      const source = result.kind === 'allow' ? 'model' : result.cause ?? 'model'
+      const entry = audit.record(agent.session, kind, tool, started, result.kind, source, verdict)
       // A tool admitted at the first gate can still request an escalation.
       // Defer the reset until it finishes, unless a newer verdict supersedes it.
       if (kind === 'tool-call' && result.kind === 'allow' && detail.callId !== undefined) {
@@ -374,17 +380,18 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
         turn.reworks = result.kind === 'rework' ? turn.reworks + 1 : 0
       }
       if (current.logDecisions || result.kind !== 'allow') {
-        const reason = !detail.native && 'note' in result ? result.note.en : ''
-        ctx.logger.info('access-review: %s %s %s (%s, %s) %s', result.kind, kind, tool, verdict.risk, verdict.decision, reason)
+        ctx.logger.info('access-review: %s %s %s (%s, %s) %s', result.kind, kind, entry.tool, verdict.risk, verdict.decision, entry.id)
       }
-      return result
+      return { ...result, entry }
     } catch (error) {
       if (cancelled()) return { kind: 'cancel' }
       const failure = reviewFailure(error, current, timeout.aborted)
       delete turn.pendingReset
       turn.reworks = 0
-      ctx.logger.warn('access-review: reviewer failed for %s: %s', tool, failure.note.en)
-      return failure
+      const source = failure.cause ?? 'error'
+      const entry = audit.record(agent.session, kind, tool, started, failure.kind, source)
+      ctx.logger.warn('access-review: reviewer failed for %s: %s', entry.tool, source)
+      return { ...failure, entry }
     }
   }
 
@@ -415,8 +422,9 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     if (exec.signal.aborted || lifecycle.signal.aborted || decision.kind === 'cancel') return { kind: 'cancel' }
     if (decision.kind === 'allow') return downstream
     if (decision.kind === 'ask') {
-      call.handoff = `access-review: "${exec.name}" ${decision.note.en}`
-      return { kind: 'ask', reason: call.handoff, displayReason: decision.note }
+      const reason = `access-review: "${exec.name}" ${decision.note.en}`
+      call.handoff = { reason, entry: decision.entry }
+      return { kind: 'ask', reason, displayReason: decision.note }
     }
     return {
       kind: 'deny', reason: feedback(exec.name, decision),
@@ -431,9 +439,10 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
     if (agent === undefined || closing) return next()
     const live = req.callId === undefined ? undefined : turns.get(agent.session)?.calls.get(req.callId)
     const call = live?.exec.name === req.toolName ? live : undefined
-    if (call?.handoff !== undefined && call.handoff === req.reason) {
+    if (call?.handoff !== undefined && call.handoff.reason === req.reason) {
+      const { entry } = call.handoff
       delete call.handoff
-      return next()
+      return audit.handoff(entry, next)
     }
     const access = accessOf(agent.session)
     if (access.builtinAuto || access.approval !== 'model') return next()
@@ -454,7 +463,7 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
       // The provider owns the localized displayReason. Keep the original
       // request, audit pair and cancellation signal on the same waterfall.
       try { native?.showReview(decision.note) } catch { /* presentation cannot change the decision */ }
-      return next()
+      return audit.handoff(decision.entry, next)
     }
     if (call) call.feedback = feedback(req.toolName, decision)
     else if (native) {
@@ -512,8 +521,9 @@ export async function apply(ctx: Context, config: Record<string, unknown> = {}, 
       definitionId: 'dsh-auto-review',
       name: 'access',
       description: 'Switch the sandbox (read-only / workspace-write / full) and the approval mode (ask / model / never) independently',
-      input: { hint: '<read-only|workspace-write|full> <ask|model|never>' },
+      input: { hint: '<read-only|workspace-write|full> <ask|model|never> | log' },
       handler: ({ agent, rawInput }: { agent: AgentLike; rawInput: string }) => {
+        if (rawInput.trim() === 'log') return { kind: 'success', text: audit.summary(agent.session) }
         const view = accessOf(agent.session)
         const args = parseAccessArgs(rawInput)
         if (args.unknown.length > 0) return { kind: 'error', text: `unknown option "${args.unknown.join(' ')}" (sandbox: read-only, workspace-write, full; approval: ask, model, never)` }

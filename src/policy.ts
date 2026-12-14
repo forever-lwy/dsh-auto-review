@@ -68,7 +68,7 @@ export interface ReviewSettings {
   historyMessages: number
   /** Recent tool calls shown to the reviewer. */
   recentActions: number
-  /** Cap for any single text the reviewer receives (arguments, a message). */
+  /** Per-text cap for context. The pending executable payload is never clipped. */
   maxTextChars: number
   /** Extra rules from the operator, appended to the reviewer policy. */
   extraPolicy: string
@@ -360,6 +360,21 @@ function render(value: unknown): string {
   try { return JSON.stringify(value, null, 2) ?? String(value) } catch { return String(value) }
 }
 
+// Neither DSH's command schema nor ACP gives a common fixed input ceiling.
+// Budget the exact submitted payload, including escaped characters. Do not
+// reuse this exception for history, a justification or a tool description.
+export function isActionBody(key: string): boolean {
+  return /^(?:command(?:_?line)?|cmd|script|code|(?:code|file)?content|(?:old|new)_?(?:string|text)|patch)$/i.test(key)
+}
+
+function pendingArguments(tool: NonNullable<ReviewInput['tool']>, limit: number): string {
+  const args = tool.arguments
+  const text = render(args)
+  if (args && typeof args === 'object' && Object.keys(args).some(isActionBody)) return text
+  if (typeof args === 'string' && /^(?:bash|pwsh|run_command|run_code)$/.test(tool.name)) return text
+  return clip(text, limit)
+}
+
 const escalationDescriptions: Record<EscalationContext, string> = {
   'tool-required': 'The tool requires one-time approval before execution. The call supplied no sandbox_permissions argument. This check does not imply a prior sandbox failure.',
   explicit: 'The call explicitly requests wider access once. No matching sandbox denial was confirmed.',
@@ -386,7 +401,7 @@ export function reviewUserText(input: ReviewInput, maxChars: number): string {
     ['PENDING_ACTION', {
       ...(input.tool ? {
         tool: input.tool.name,
-        arguments: input.kind === 'antigravity-native' ? input.tool.arguments : clip(render(input.tool.arguments), maxChars),
+        arguments: input.kind === 'antigravity-native' ? input.tool.arguments : pendingArguments(input.tool, maxChars),
       } : {}),
       ...(input.reason ? { reason: clip(input.reason, maxChars) } : {}),
     }],

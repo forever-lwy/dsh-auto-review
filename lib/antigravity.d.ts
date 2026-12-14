@@ -28,7 +28,7 @@ export declare function nativeApproval(request: {
     callId?: string;
     reason?: string;
 }, lookup: () => NativeRegistry | undefined): NativeApproval | undefined;
-/** Preserve structured arguments. Show the command and target before any
- * large file content, and mark omissions instead of silently dropping them. */
+/** The entire current command or script gets its own budget. In particular,
+ * neither a long preceding description nor JSON escaping may consume it. */
 export declare function nativeArguments(details: NativeDetails, limit: number): unknown;
 export {};
