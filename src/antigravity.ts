@@ -1,4 +1,4 @@
-import { clip, type RecentAction } from './policy.js'
+import { clip, isActionBody, type RecentAction } from './policy.js'
 import type { ReviewNote } from './decision.js'
 
 interface NativeDetails {
@@ -97,15 +97,17 @@ export function nativeApproval(
   }
 }
 
-/** Preserve structured arguments. Show the command and target before any
- * large file content, and mark omissions instead of silently dropping them. */
+/** The entire current command or script gets its own budget. In particular,
+ * neither a long preceding description nor JSON escaping may consume it. */
 export function nativeArguments(details: NativeDetails, limit: number): unknown {
-  if (JSON.stringify(details).length <= limit) return details
+  const entries = Object.entries(details.rawInput)
+  const context = entries.filter(([key]) => !isActionBody(key))
+  if (JSON.stringify({ rawInput: Object.fromEntries(context), locations: details.locations }).length <= limit) return details
   const priority = (key: string) => /^(?:command(?:_?line)?|cwd|.*path|target_?file|.*directory)$/i.test(key) ? 0 : 1
-  const entries = Object.entries(details.rawInput).sort(([a], [b]) => priority(a) - priority(b))
   const rawInput: Record<string, unknown> = Object.create(null)
+  for (const [key, value] of entries) if (isActionBody(key)) rawInput[key] = value
   let budget = limit
-  for (const [key, value] of entries) {
+  for (const [key, value] of context.sort(([a], [b]) => priority(a) - priority(b))) {
     budget -= key.length + 4
     if (budget <= 0) break
     const text = typeof value === 'string' ? value : JSON.stringify(value)

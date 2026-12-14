@@ -198,8 +198,7 @@ test('reviewer prompt: clipping and operator rules', () => {
   assert.ok(long.length < 1200 && /characters omitted/.test(long))
   const text = reviewUserText({ kind: 'tool-call', cwd: '/w', sandbox: 'danger-full-access', reason: undefined, tool: { name: 'bash', arguments: { command: 'y'.repeat(10_000) } },
     projectInstructions: [], userMessages: ['go'], recentActions: [], subagent: false }, 2000)
-  assert.ok(text.length < 4000)
-  assert.match(text, /PENDING_ACTION/)
+  assert.equal(JSON.parse(JSON.parse(text.split('PENDING_ACTION\n')[1]).arguments).command, 'y'.repeat(10_000))
   assert.doesNotMatch(reviewSystemPrompt(''), /OPERATOR_RULES/)
   assert.match(reviewSystemPrompt('no git push'), /OPERATOR_RULES[\s\S]*no git push/)
 })

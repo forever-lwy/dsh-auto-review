@@ -3,6 +3,9 @@
 // ApprovalService, the built-in permission preset service, and LlmRuntime
 // with a scripted reviewer adapter.
 import { test } from 'node:test'
+import { mkdtempSync, readFileSync, rmSync, statSync, mkdirSync, writeFileSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
@@ -87,9 +90,19 @@ async function setup({ config = {}, script = [], sandboxDefault = 'workspace-wri
   }))
 
   // apply awaits its projection registration; wait until the plugin is active.
-  const fiber = await ctx.plugin(Plugin, { reviewerProvider: 'reviewer', reviewerModel: 'judge', ...config })
-  await fiber.await()
-  return { ctx, adapter, asked, user, ran, commands, fiber }
+  const home = mkdtempSync(join(tmpdir(), 'review-test-'))
+  const audit = join(home, 'logs/dsh-auto-review/decisions.jsonl')
+  ctx.effect(() => () => rmSync(home, { recursive: true, force: true }), 'remove isolated review log')
+  const previous = process.env.DSH_HOME
+  try {
+    process.env.DSH_HOME = home
+    const fiber = await ctx.plugin(Plugin, { reviewerProvider: 'reviewer', reviewerModel: 'judge', ...config })
+    await fiber.await()
+    return { ctx, adapter, asked, user, ran, commands, fiber, audit }
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
 }
 
 let sessionCounter = 0
@@ -286,7 +299,7 @@ test('native allow, denial and reviewer failures isolate notes and suppress sens
 
 test('native timeout explains the handoff while large inputs stay complete for the user', async () => {
   const hang = options => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)))
-  const { ctx, asked, adapter, user } = await setup({
+  const { ctx, asked, adapter, user, audit } = await setup({
     config: { defaultApproval: 'model', timeoutSeconds: 5, maxTextChars: 500 }, script: [hang],
   })
   const realTimeout = AbortSignal.timeout
@@ -297,6 +310,11 @@ test('native timeout explains the handoff while large inputs stay complete for t
     assert.equal(await ctx.approval.request(request), 'allowed-once')
     assert.equal(asked.length, 1)
     assert.match(user.presented[0].zh, /超时/)
+    const [review, resolved] = auditRows(audit)
+    assert.equal(review.source, 'timeout')
+    assert.equal(review.decision, 'ask')
+    assert.equal(resolved.outcome, 'allowed-once')
+    assert.equal(review.id, resolved.id)
     assert.ok(user.presented[0].zh.endsWith(request.reason))
     const prompt = adapter.calls[0].messages[0].content[0].text
     const action = JSON.parse(prompt.split('PENDING_ACTION\n')[1])
@@ -754,6 +772,85 @@ test('disposal stops gating and leaves model sessions on the native ask policy',
 })
 
 const lastReview = adapter => adapter.calls.at(-1).messages[0].content[0].text
+const auditRows = file => readFileSync(file, 'utf8').trim().split('\n').map(row => JSON.parse(row))
+
+test('current ACP and DSH bodies survive long JSON escaping, context and history do not grow', async () => {
+  const { ctx, adapter } = await setup({ config: { defaultApproval: 'model', maxTextChars: 500 },
+    script: Array(5).fill(allow) })
+  try {
+    const { agent } = liveSession(ctx, { request: 'background'.repeat(1600) })
+    const issue = nativeRequests(ctx, agent)
+    const body = '😃\n"'.repeat(51000) + '正文中间' + 'x'.repeat(100000)
+    for (const [name, rawInput] of [
+      ['run_command', { Description: 'extra'.repeat(300), CommandLine: body, Cwd: '/project' }],
+      ['write_file', { Content: body, Overwrite: true, Path: '/project/output.py' }],
+    ]) {
+      await ctx.approval.request(issue({ rawInput, override: { toolName: name } }).request)
+      const prompt = lastReview(adapter)
+      const args = JSON.parse(prompt.split('PENDING_ACTION\n')[1]).arguments
+      if (name === 'write_file') assert.deepEqual(args.rawInput, rawInput)
+      else {
+        assert.equal(args.rawInput.CommandLine, body)
+        assert.equal(args.rawInput.Cwd, '/project')
+        assert.equal(args.truncated, true)
+      }
+      assert.doesNotMatch(prompt, /(?:background){100}|(?:extra){200}/)
+    }
+    await callTool(ctx, agent, 'escalating', body)
+    assert.equal(JSON.parse(JSON.parse(lastReview(adapter).split('PENDING_ACTION\n')[1]).arguments).command, body)
+    await callTool(ctx, agent, 'escalating', 'pwd')
+    assert.doesNotMatch(lastReview(adapter), /正文中间/)
+    assert.ok(lastReview(adapter).length < 6000)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('redacted audit distinguishes verdict, enforced decision, handoff and downstream outcome', async () => {
+  const { ctx, commands, audit } = await setup({ config: { defaultApproval: 'model', denialThreshold: 2 },
+    userAnswer: 'rejected', script: [allow, critical,
+      '{"decision":"rework","risk":"low","reason":"private-note"}',
+      '{"decision":"rework","risk":"low"}', 'not json', new Error('private-error'),
+      '{"decision":"ask","risk":"medium"}'] })
+  try {
+    const { agent } = liveSession(ctx, { request: 'private-user-text' })
+    const other = liveSession(ctx).agent
+    const run = (agent, rawInput) => commands.get('access').handler({ agent, rawInput })
+    const issue = nativeRequests(ctx, agent)
+    for (let i = 0; i < 6; i++) await ctx.approval.request(issue({ rawInput: { CommandLine: 'private-command' } }).request)
+    run(agent, 'full model')
+    await callTool(ctx, agent, 'bash', 'private-command')
+    const rows = auditRows(audit)
+    const reviews = rows.filter(r => r.event === 'review')
+    assert.deepEqual(reviews.map(r => r.decision), ['allow', 'block', 'rework', 'ask', 'ask', 'ask', 'ask'])
+    assert.deepEqual(reviews.map(r => r.source), ['model', 'model', 'model', 'threshold', 'invalid-response', 'error', 'model'])
+    assert.equal(reviews[3].verdict, 'rework')
+    assert.equal(reviews[6].kind, 'tool-call')
+    const manual = rows.filter(r => r.event === 'handoff')
+    assert.deepEqual(manual.map(r => r.id), reviews.slice(3).map(r => r.id))
+    assert.ok(manual.every(r => r.outcome === 'rejected'))
+    if (process.platform !== 'win32') assert.equal(statSync(audit).mode & 0o777, 0o600)
+    assert.doesNotMatch(JSON.stringify(rows), /private-|\/project|\/work|rpc-1/)
+    assert.match(run(agent, 'log').text, /模型放行[\s\S]*拒绝[\s\S]*打回[\s\S]*转人工.*→ 拒绝/)
+    assert.match(run(other, 'log').text, /暂无/)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('audit writer rotates and never follows a substituted log or changes an approval', async () => {
+  const { ctx, audit } = await setup({ config: { defaultApproval: 'model' }, script: [allow, critical] })
+  try {
+    const issue = nativeRequests(ctx, liveSession(ctx).agent)
+    mkdirSync(join(audit, '..'), { recursive: true })
+    writeFileSync(audit, 'x'.repeat(2 * 1024 * 1024))
+    assert.equal(await ctx.approval.request(issue().request), 'allowed-once')
+    assert.equal(auditRows(audit).length, 1)
+    assert.equal(statSync(audit + '.1').size, 2 * 1024 * 1024)
+    if (process.platform !== 'win32') {
+      rmSync(audit)
+      symlinkSync(audit + '.1', audit)
+      assert.equal(await ctx.approval.request(issue().request), 'rejected')
+      assert.equal(statSync(audit + '.1').size, 2 * 1024 * 1024)
+    }
+  } finally { await ctx.fiber.dispose() }
+})
 
 test('an explicit follow-up can refer to a failed Native copy without granting deletion automatically', async () => {
   const { ctx, adapter, asked } = await setup({
