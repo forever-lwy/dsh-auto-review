@@ -3,9 +3,10 @@
  * action and ask a model for a risk assessment and decision.
  */
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { nativeHistory } from './antigravity.js'
 import {
   parseVerdict, reviewSystemPrompt, reviewUserText,
-  type RequestKind, type ReviewInput, type ReviewSettings, type SandboxMode, type Verdict,
+  type RecentAction, type RequestKind, type ReviewInput, type ReviewSettings, type SandboxMode, type Verdict,
 } from './policy.js'
 
 /** The Session members the reviewer reads. */
@@ -37,7 +38,7 @@ function messageText(content: unknown): string {
 export interface SessionFacts {
   projectInstructions: string[]
   userMessages: string[]
-  recentActions: { name: string; arguments: string }[]
+  recentActions: RecentAction[]
   /** Arguments of `callId` as the model wrote them, when it is on the surface. */
   pending?: { name: string; arguments: unknown }
 }
@@ -45,25 +46,54 @@ export interface SessionFacts {
 /**
  * Walk the model-visible surface once. Only human messages (and, in a
  * delegated child, its parent's task) are labelled as instructions; tool
- * calls are facts; assistant prose and tool results are left out.
+ * calls and their status are context. Exclude assistant prose and raw outputs.
  */
 export function collectFacts(session: SessionLike, settings: Pick<ReviewSettings, 'historyMessages' | 'recentActions'>, callId?: string): SessionFacts {
   const subagent = session.header.origin === 'subagent'
   const projectInstructions: string[] = []
   const userMessages: string[] = []
-  const actions: { name: string; arguments: string }[] = []
+  const actions: { seq: number; id?: string; action: RecentAction }[] = []
+  let lastUserSeq = -1
+  const remember = (seq: number, action: RecentAction, id?: string) => {
+    actions.push({ seq, action, id })
+    if (actions.length > settings.recentActions) actions.shift()
+  }
   let pending: SessionFacts['pending']
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq)
     if (event === undefined) continue
     if (event.type === 'user/message') {
       const source = event.data?.source ?? {}
+      if (source.kind === 'agy-native-tool') {
+        const action = settings.recentActions > 0 && nativeHistory(source)
+        if (action) remember(seq, action)
+        continue
+      }
       const body = messageText(event.data?.content)
       if (body === '') continue
       if (source.kind === 'agent-instructions') projectInstructions.push(body)
-      else if (source.kind === 'user' && typeof source.rpcId === 'string') userMessages.push(body)
-      else if (subagent && (source.kind === 'user' || (source.kind === 'agent-message' && source.senderSessionId === session.header.parentSession))) {
+      else if (source.kind === 'user' && typeof source.rpcId === 'string') {
+        userMessages.push(body)
+        lastUserSeq = seq
+      } else if (subagent && (source.kind === 'user' || (source.kind === 'agent-message' && source.senderSessionId === session.header.parentSession))) {
         userMessages.push(`[task from the parent agent]\n${body}`)
+      }
+      continue
+    }
+    if (event.type === 'tool/result') {
+      const message = event.data?.message
+      const id = message?.toolCallId
+      if (typeof id !== 'string' || message.role !== 'tool' || message.source?.kind !== 'tool' || message.source.callId !== id) continue
+      const prior = actions.findLast(item => item.id === id)?.action
+      if (!prior || prior.status) continue
+      // A returned shell tool may still have exited nonzero. The session log
+      // has no canonical value, so make no claim about its side effects.
+      prior.status = message.isError ? 'failed' : 'returned'
+      const code = event.data?.error?.code
+      if (message.isError && (code === 'SANDBOX_ESCALATION_REJECTED' || code === 'APPROVAL_REJECTED' || code === 'ACCESS_REVIEW_DENIED')) {
+        prior.approval = 'denied'
+      } else if (message.isError && (code === 'FS_SANDBOX_DENIED' || code === 'SANDBOX_DENIED')) {
+        prior.issue = 'sandbox-denied'
       }
       continue
     }
@@ -77,13 +107,16 @@ export function collectFacts(session: SessionLike, settings: Pick<ReviewSettings
         pending = { name: block.name, arguments: parsed }
         continue
       }
-      actions.push({ name: String(block.name), arguments: args })
+      if (settings.recentActions > 0) remember(seq, { name: String(block.name), arguments: args }, block.id)
     }
   }
   return {
     projectInstructions,
     userMessages: settings.historyMessages === 0 ? [] : userMessages.slice(-settings.historyMessages),
-    recentActions: settings.recentActions === 0 ? [] : actions.slice(-settings.recentActions),
+    recentActions: actions.map(({ seq, action }) => {
+      if (settings.historyMessages > 0 && seq < lastUserSeq) action.beforeLatestUserMessage = true
+      return action
+    }),
     ...(pending === undefined ? {} : { pending }),
   }
 }
