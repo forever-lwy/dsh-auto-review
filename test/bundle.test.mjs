@@ -7,9 +7,9 @@ import * as Plugin from '../lib/index.js'
 const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 const patchFile = new URL('../cordis.patch.yml', import.meta.url).pathname
 
-test('package declares an installable ungated bundle with a browser build', async () => {
+test('package declares an installable RC2 bundle with a browser build', async () => {
   assert.equal(packageJson.dsh.bundle.patch, './cordis.patch.yml')
-  assert.equal(packageJson.engines.dsh, '*', 'never gate on the dsh version')
+  assert.equal(packageJson.engines.dsh, '>=0.4.0-rc.2')
   assert.equal(packageJson.exports['./client'], './lib/client.js')
   assert.ok(packageJson.files.includes('lib') && packageJson.files.includes('cordis.patch.yml'))
   assert.equal(packageJson.scripts.prepare, 'npm run build')
